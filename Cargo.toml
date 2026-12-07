@@ -7,3 +7,5 @@ license.workspace = true
 publish = false
 
 [dependencies]
+# The notify socket: credentials and descriptors passed with datagrams (std has neither).
+rustix = { version = "1", features = ["net"] }
