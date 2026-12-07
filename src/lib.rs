@@ -16,6 +16,8 @@
 //! - [`specifier`]: `%n`, `%i` and the other specifiers.
 //! - [`condition`]: `Condition*=` and `Assert*=`.
 //! - [`graph`]: the units a start reaches and their relationships, with default dependencies.
+//! - [`service`]: a service's `[Service]` and exec settings, typed, for the supervisor.
+//! - [`time`]: time spans (`5s`, `1min 30s`, `infinity`).
 //! - [`options`]: which settings the stand-in honours, and a notice for every one it doesn't.
 //! - [`tmpfiles`]: which `tmpfiles.d(5)` files apply, merged for the image's own `systemd-tmpfiles`.
 
@@ -25,8 +27,10 @@ pub mod loader;
 pub mod name;
 pub mod options;
 pub mod paths;
+pub mod service;
 pub mod specifier;
 pub mod syntax;
+pub mod time;
 pub mod tmpfiles;
 
 pub use loader::{LoadState, LoadedUnit, Loader};
