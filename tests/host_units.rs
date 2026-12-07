@@ -4,10 +4,12 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rookery::graph::{DependencyGraph, DependencyKind};
 use rookery::loader::LoadState;
 use rookery::paths::UserDirs;
-use rookery::{options, Loader, Scope, SearchPath};
+use rookery::{options, Loader, Scope, SearchPath, UnitName};
 
 #[test]
 fn loads_every_host_system_unit() {
@@ -190,6 +192,151 @@ fn systemd_show<'a>(
                 .collect()
         })
         .collect()
+}
+
+/// The other differential check: the dependencies of everything `default.target` reaches. Every
+/// edge Rookery records, declared or default, systemd has too, on the same unit. systemd also lists
+/// the mirrored side of `Before=`/`After=` and `Conflicts=`, and implicit dependencies of unit types
+/// Rookery doesn't model yet, so only this direction is checked. Units systemd hasn't reloaded since
+/// their files changed are reported, not compared.
+#[test]
+fn system_default_target_dependencies_match_the_running_systemd() {
+    compare_default_target(Scope::System);
+}
+
+/// The same for the user manager, where the tests run in a session that has one.
+#[test]
+fn user_default_target_dependencies_match_the_running_systemd() {
+    compare_default_target(Scope::User);
+}
+
+fn compare_default_target(scope: Scope) {
+    if !Path::new("/usr/lib/systemd/system").is_dir() || !manager_reachable(scope) {
+        eprintln!("no running {scope:?} systemd to compare with, skipping");
+        return;
+    }
+    let loader = Loader::new(SearchPath::new(scope, &UserDirs::from_env(), None));
+    let root = UnitName::parse("default.target").unwrap();
+    let graph = DependencyGraph::load(&loader, &root, scope);
+    let loaded: Vec<String> = graph
+        .units()
+        .values()
+        .filter(|u| u.state == LoadState::Loaded)
+        .map(|u| u.id.to_string())
+        .collect();
+    let mut ids = Vec::new();
+    let mut stale = Vec::new();
+    for chunk in loaded.chunks(64) {
+        let reload = systemd_show(scope, "NeedDaemonReload", chunk.iter().map(String::as_str));
+        for (id, need) in chunk.iter().zip(reload) {
+            if need.contains("yes") {
+                stale.push(id.clone());
+            } else {
+                ids.push(id.as_str());
+            }
+        }
+    }
+    let loaded_at = units_loaded_at(scope);
+    let mut mismatches = Vec::new();
+    let mut changed = Vec::new();
+    let mut edges = 0;
+    for kind in DependencyKind::ALL {
+        for chunk in ids.chunks(64) {
+            let theirs = systemd_show(scope, kind.key(), chunk.iter().copied());
+            for (id, systemd) in chunk.iter().zip(theirs) {
+                let from = UnitName::parse(id).unwrap();
+                for edge in graph.of(&from, kind) {
+                    edges += 1;
+                    if !systemd.contains(&edge.to.to_string()) {
+                        let default = if edge.implicit { " (default)" } else { "" };
+                        let line = format!(
+                            "{id}: {}={}{default} not in systemd's {systemd:?}",
+                            kind.key(),
+                            edge.to
+                        );
+                        let mut names = graph
+                            .unit(&from)
+                            .map(|u| u.names.clone())
+                            .unwrap_or_default();
+                        names.extend(
+                            graph
+                                .unit(&edge.to)
+                                .map_or_else(|| vec![edge.to.clone()], |u| u.names.clone()),
+                        );
+                        if loaded_at.is_some_and(|t| changed_since(&loader, &names, t)) {
+                            changed.push(line);
+                        } else {
+                            mismatches.push(line);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "compared {edges} dependencies of {} units with the {scope:?} systemd",
+        ids.len()
+    );
+    report("units systemd needs to reload", &stale);
+    report(
+        "differences in files changed since systemd loaded its units",
+        &changed,
+    );
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// When the manager of `scope` last loaded its units (at start or `daemon-reload`), from
+/// `UnitsLoadFinishTimestamp`, in microseconds since the epoch.
+fn units_loaded_at(scope: Scope) -> Option<SystemTime> {
+    let mut cmd = Command::new("busctl");
+    if scope == Scope::User {
+        cmd.arg("--user");
+    }
+    let out = cmd
+        .args([
+            "get-property",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "UnitsLoadFinishTimestamp",
+        ])
+        .output()
+        .ok()?;
+    let usec: u64 = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    (usec > 0).then(|| UNIX_EPOCH + Duration::from_micros(usec))
+}
+
+/// Whether any file that makes up a unit of these `names` (its file or link, drop-ins, dependency
+/// directories) changed after `t`. A running manager doesn't see a link a package added after it
+/// loaded its units (CI installs PipeWire and dbus-broker while the runner's systemd runs), and
+/// `NeedDaemonReload` doesn't cover `.wants/` directories.
+fn changed_since(loader: &Loader, names: &[UnitName], t: SystemTime) -> bool {
+    let newer = |p: &Path| {
+        p.symlink_metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|m| m > t)
+    };
+    loader.search_path().dirs().iter().any(|dir| {
+        names.iter().any(|name| {
+            let name = name.to_string();
+            newer(&dir.join(&name))
+                || [".d", ".wants", ".requires", ".upholds"]
+                    .iter()
+                    .any(|suffix| {
+                        let sub = dir.join(format!("{name}{suffix}"));
+                        newer(&sub)
+                            || std::fs::read_dir(&sub)
+                                .into_iter()
+                                .flatten()
+                                .flatten()
+                                .any(|e| newer(&e.path()))
+                    })
+        })
+    })
 }
 
 /// systemctl prints a name with a backslash in it quoted, its backslashes doubled.

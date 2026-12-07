@@ -15,10 +15,12 @@
 //! - [`loader`]: finding a unit's fragment, aliases, masks, drop-ins and `.wants/` directories.
 //! - [`specifier`]: `%n`, `%i` and the other specifiers.
 //! - [`condition`]: `Condition*=` and `Assert*=`.
+//! - [`graph`]: the units a start reaches and their relationships, with default dependencies.
 //! - [`options`]: which settings the stand-in honours, and a notice for every one it doesn't.
 //! - [`tmpfiles`]: which `tmpfiles.d(5)` files apply, merged for the image's own `systemd-tmpfiles`.
 
 pub mod condition;
+pub mod graph;
 pub mod loader;
 pub mod name;
 pub mod options;

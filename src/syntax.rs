@@ -173,6 +173,18 @@ fn is_comment(trimmed: &str) -> bool {
 ///
 /// Returns `None` for an unterminated quote.
 pub fn split_words(value: &str) -> Option<Vec<String>> {
+    split(value, false)
+}
+
+/// Splits a list of unit names, as dependency settings like `Wants=` and `After=` take them: like
+/// [`split_words`], but a `\` escape is kept as written, because it is part of the name
+/// (`systemd-fsck@dev-disk-by\x2duuid-….service`, as generators write them).
+#[must_use]
+pub fn split_unit_names(value: &str) -> Option<Vec<String>> {
+    split(value, true)
+}
+
+fn split(value: &str, retain_escapes: bool) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut chars = value.chars().peekable();
     loop {
@@ -190,6 +202,10 @@ pub fn split_words(value: &str) -> Option<Vec<String>> {
                 (None, '"' | '\'') => quote = Some(c),
                 (Some(q), c) if c == q => quote = None,
                 (_, '\\') => match chars.next() {
+                    Some(n) if retain_escapes => {
+                        word.push('\\');
+                        word.push(n);
+                    }
                     Some(n) => word.push(unescape_char(n)),
                     None => word.push('\\'),
                 },
@@ -326,6 +342,16 @@ mod tests {
         assert_eq!(split_words(r"a\sb \n").unwrap(), vec!["a b", "\n"]);
         assert_eq!(split_words(r"trail\").unwrap(), vec!["trail\\"]);
         assert!(split_words("\"open").is_none());
+    }
+
+    #[test]
+    fn unit_names_keep_their_escapes() {
+        assert_eq!(
+            split_unit_names(r#"a\x2db.service "c d.service"  e\\f.mount"#).unwrap(),
+            vec![r"a\x2db.service", "c d.service", r"e\\f.mount"]
+        );
+        assert_eq!(split_unit_names(r"trail\").unwrap(), vec!["trail\\"]);
+        assert!(split_unit_names("'open").is_none());
     }
 
     #[test]
