@@ -207,6 +207,32 @@ impl DependencyGraph {
             .filter(move |d| &d.from == from && d.kind == kind)
     }
 
+    /// The edges of `kind` other units declared, or were given, on `to`: the reverse of
+    /// [`DependencyGraph::of`].
+    pub fn on<'a>(
+        &'a self,
+        to: &'a UnitName,
+        kind: DependencyKind,
+    ) -> impl Iterator<Item = &'a Dependency> + 'a {
+        self.dependencies
+            .iter()
+            .filter(move |d| &d.to == to && d.kind == kind)
+    }
+
+    /// Adds another graph's units and edges, so one graph can hold every unit the manager has
+    /// loaded: stopping a unit reaches the units that require it, which a start of this graph's
+    /// root may never have loaded. The root stays this graph's.
+    pub fn merge(&mut self, other: DependencyGraph) {
+        for (id, unit) in other.units {
+            self.units.entry(id).or_insert(unit);
+        }
+        for (name, id) in other.ids {
+            self.ids.entry(name).or_insert(id);
+        }
+        self.dependencies.extend(other.dependencies);
+        self.warnings.extend(other.warnings);
+    }
+
     #[must_use]
     pub fn has(&self, from: &UnitName, kind: DependencyKind, to: &UnitName) -> bool {
         self.of(from, kind).any(|d| &d.to == to)
@@ -835,6 +861,41 @@ mod tests {
         facts.hostname = Some("seal".into());
         let g = DependencyGraph::load_with(&l, &n("top.target"), &facts);
         assert_eq!(explicit(&g), ["top.target Wants host-seal.service"]);
+    }
+
+    #[test]
+    fn merged_graphs_answer_reverse_lookups() {
+        let (t, l) = setup();
+        t.write(
+            "units/a.service",
+            "[Unit]\nDefaultDependencies=no\nRequires=c.service\n",
+        );
+        t.write(
+            "units/b.service",
+            "[Unit]\nDefaultDependencies=no\nBindsTo=c.service\nWants=a.service\n",
+        );
+        t.write("units/c.service", "[Unit]\nDefaultDependencies=no\n");
+        let mut g = load(&l, "a.service");
+        assert_eq!(g.on(&n("c.service"), DependencyKind::BindsTo).count(), 0);
+        g.merge(load(&l, "b.service"));
+        assert_eq!(g.root(), &n("a.service"));
+        assert_eq!(loaded(&g), ["a.service", "b.service", "c.service"]);
+        let requirers: Vec<_> = g
+            .on(&n("c.service"), DependencyKind::Requires)
+            .chain(g.on(&n("c.service"), DependencyKind::BindsTo))
+            .map(|d| d.from.to_string())
+            .collect();
+        assert_eq!(requirers, ["a.service", "b.service"]);
+        // What either graph knew stays: the first graph's copy of a unit both loaded is kept.
+        assert!(g.has(&n("b.service"), DependencyKind::Wants, &n("a.service")));
+        assert_eq!(g.unit(&n("b.service")).unwrap().id, n("b.service"));
+        let mut broken = load(&l, "c.service");
+        t.write(
+            "units/d.service",
+            "[Unit]\nDefaultDependencies=no\nWants=bad@@.service\n",
+        );
+        broken.merge(load(&l, "d.service"));
+        assert_eq!(broken.warnings().len(), 1);
     }
 
     #[test]
