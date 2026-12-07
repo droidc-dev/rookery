@@ -1,0 +1,1603 @@
+//! One service's life, as a state machine: which command runs when, when the service counts as
+//! started, how it is stopped, and whether it comes back (`systemd.service(5)`, `systemd.kill(5)`).
+//!
+//! It does no I/O. The manager feeds it what happened (a process started or exited, a notification
+//! arrived, a timer fired) and carries out the [`Action`]s it returns: spawn this command, signal
+//! these processes, arm this timer, report this job's result. Which processes belong to the service
+//! is the manager's to track (`docs/design/systemd-standin.md`, "Process tracking without cgroups");
+//! it reports that none are left with [`Service::processes_gone`].
+//!
+//! The states and results are named as `systemctl` shows them (`SubState`, `ActiveState`,
+//! `Result`). Not here yet: reloading (`ExecReload=`, `Type=notify-reload`'s `RELOADING=1`), the
+//! watchdog, `RuntimeMaxSec=`, `ExitType=cgroup`, start rate limits, and acting on `STOPPING=1`,
+//! which is accepted and otherwise ignored.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use crate::notify::Notification;
+use crate::service::{ExecCommand, ExitCause, KillMode, NotifyAccess, ServiceConfig, ServiceType};
+
+const SIGCONT: i32 = 18;
+const SIGHUP: i32 = 1;
+
+/// `ActiveState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveState {
+    Inactive,
+    Activating,
+    Active,
+    Deactivating,
+    Failed,
+}
+
+impl ActiveState {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActiveState::Inactive => "inactive",
+            ActiveState::Activating => "activating",
+            ActiveState::Active => "active",
+            ActiveState::Deactivating => "deactivating",
+            ActiveState::Failed => "failed",
+        }
+    }
+}
+
+/// A service's `SubState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubState {
+    Dead,
+    Condition,
+    StartPre,
+    Start,
+    StartPost,
+    Running,
+    /// Its processes are gone, and `RemainAfterExit=yes` keeps it active.
+    Exited,
+    Stop,
+    StopSigterm,
+    StopSigkill,
+    StopPost,
+    FinalSigterm,
+    FinalSigkill,
+    Failed,
+    AutoRestart,
+}
+
+impl SubState {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SubState::Dead => "dead",
+            SubState::Condition => "condition",
+            SubState::StartPre => "start-pre",
+            SubState::Start => "start",
+            SubState::StartPost => "start-post",
+            SubState::Running => "running",
+            SubState::Exited => "exited",
+            SubState::Stop => "stop",
+            SubState::StopSigterm => "stop-sigterm",
+            SubState::StopSigkill => "stop-sigkill",
+            SubState::StopPost => "stop-post",
+            SubState::FinalSigterm => "final-sigterm",
+            SubState::FinalSigkill => "final-sigkill",
+            SubState::Failed => "failed",
+            SubState::AutoRestart => "auto-restart",
+        }
+    }
+
+    #[must_use]
+    pub fn active_state(self) -> ActiveState {
+        match self {
+            SubState::Dead => ActiveState::Inactive,
+            SubState::Condition
+            | SubState::StartPre
+            | SubState::Start
+            | SubState::StartPost
+            | SubState::AutoRestart => ActiveState::Activating,
+            SubState::Running | SubState::Exited => ActiveState::Active,
+            SubState::Stop
+            | SubState::StopSigterm
+            | SubState::StopSigkill
+            | SubState::StopPost
+            | SubState::FinalSigterm
+            | SubState::FinalSigkill => ActiveState::Deactivating,
+            SubState::Failed => ActiveState::Failed,
+        }
+    }
+}
+
+/// A service's `Result`: why it last stopped, or `success`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceResult {
+    Success,
+    /// A process exited with a failing status.
+    ExitCode,
+    /// A process was killed by a signal that isn't a clean exit.
+    Signal,
+    Timeout,
+    /// The main process exited before it said it was ready.
+    Protocol,
+    /// A command couldn't be started.
+    Resources,
+}
+
+impl ServiceResult {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ServiceResult::Success => "success",
+            ServiceResult::ExitCode => "exit-code",
+            ServiceResult::Signal => "signal",
+            ServiceResult::Timeout => "timeout",
+            ServiceResult::Protocol => "protocol",
+            ServiceResult::Resources => "resources",
+        }
+    }
+}
+
+/// Which process a spawned command becomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// The service's main process (`$MAINPID`).
+    Main,
+    /// A process running one of the other `Exec*=` commands.
+    Control,
+}
+
+/// Which processes to signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Main,
+    Control,
+    /// Every process the manager tracks for the service, main and control included.
+    All,
+}
+
+/// How a job ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobResult {
+    Done,
+    Failed,
+    /// Another job for the unit took its place.
+    Canceled,
+}
+
+/// What the manager is to do next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Run `command` and report back with [`Service::spawned`] or [`Service::spawn_failed`].
+    /// With `after_exec`, report success only once `execve` has succeeded.
+    Spawn {
+        command: ExecCommand,
+        role: Role,
+        after_exec: bool,
+    },
+    Kill {
+        target: Target,
+        signal: i32,
+    },
+    /// Call [`Service::timer`] at this time, replacing any earlier one; `None` cancels it.
+    Timer(Option<Instant>),
+    /// `Type=forking`: find the daemon (`PIDFile=`, or a guess) and report it with
+    /// [`Service::main_pid_found`].
+    FindMainPid,
+    /// The current start or stop job ended.
+    JobFinished(JobResult),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Job {
+    Start,
+    Stop,
+}
+
+/// One service, from its settings.
+#[derive(Debug)]
+pub struct Service {
+    config: ServiceConfig,
+    state: SubState,
+    result: ServiceResult,
+    job: Option<Job>,
+    main_pid: Option<u32>,
+    control_pid: Option<u32>,
+    /// Commands still to run in the current state.
+    commands: VecDeque<ExecCommand>,
+    /// The command running now.
+    current: Option<ExecCommand>,
+    /// Whether the manager last said none of the service's processes are left.
+    empty: bool,
+    deadline: Option<Instant>,
+    /// The deadline the timeout setting gave, before `EXTEND_TIMEOUT_USEC=`.
+    configured_deadline: Option<Instant>,
+    /// The main process's last exit: code, or signal.
+    main_exit: Option<(Option<i32>, Option<i32>)>,
+    /// A stop was asked for, so the service doesn't restart on its own.
+    stop_requested: bool,
+    /// The start got as far as running (`ExecStop=` runs only then).
+    started: bool,
+    status: Option<String>,
+    restarts: u32,
+    actions: Vec<Action>,
+}
+
+impl Service {
+    #[must_use]
+    pub fn new(config: ServiceConfig) -> Service {
+        Service {
+            config,
+            state: SubState::Dead,
+            result: ServiceResult::Success,
+            job: None,
+            main_pid: None,
+            control_pid: None,
+            commands: VecDeque::new(),
+            current: None,
+            empty: true,
+            deadline: None,
+            configured_deadline: None,
+            main_exit: None,
+            stop_requested: false,
+            started: false,
+            status: None,
+            restarts: 0,
+            actions: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &ServiceConfig {
+        &self.config
+    }
+
+    #[must_use]
+    pub fn state(&self) -> SubState {
+        self.state
+    }
+
+    #[must_use]
+    pub fn active_state(&self) -> ActiveState {
+        self.state.active_state()
+    }
+
+    #[must_use]
+    pub fn result(&self) -> ServiceResult {
+        self.result
+    }
+
+    #[must_use]
+    pub fn main_pid(&self) -> Option<u32> {
+        self.main_pid
+    }
+
+    #[must_use]
+    pub fn control_pid(&self) -> Option<u32> {
+        self.control_pid
+    }
+
+    /// The main process's last exit, as `(code, signal)`, for `$EXIT_CODE` and `$EXIT_STATUS`.
+    #[must_use]
+    pub fn main_exit(&self) -> Option<(Option<i32>, Option<i32>)> {
+        self.main_exit
+    }
+
+    /// The last `STATUS=` the service sent.
+    #[must_use]
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    /// How often the service restarted on its own (`NRestarts`).
+    #[must_use]
+    pub fn restarts(&self) -> u32 {
+        self.restarts
+    }
+
+    /// Starts the service, as a start job. A service already up finishes the job at once; one in
+    /// the middle of starting carries on. The manager runs one job per unit at a time, so a start
+    /// while stopping is not expected and does nothing.
+    pub fn start(&mut self, now: Instant) -> Vec<Action> {
+        match self.state {
+            SubState::Dead | SubState::Failed | SubState::AutoRestart => {
+                self.job = Some(Job::Start);
+                self.begin(now);
+            }
+            SubState::Running | SubState::Exited => {
+                self.actions.push(Action::JobFinished(JobResult::Done));
+            }
+            _ => {}
+        }
+        self.take()
+    }
+
+    /// Stops the service, as a stop job, cancelling a start job in progress.
+    pub fn stop(&mut self, now: Instant) -> Vec<Action> {
+        if self.job == Some(Job::Start) {
+            self.actions.push(Action::JobFinished(JobResult::Canceled));
+        }
+        self.job = Some(Job::Stop);
+        self.stop_requested = true;
+        match self.state {
+            SubState::Dead | SubState::Failed => self.finish_job(JobResult::Done),
+            SubState::AutoRestart => {
+                self.set_deadline(None);
+                self.state = SubState::Dead;
+                self.finish_job(JobResult::Done);
+            }
+            SubState::Condition | SubState::StartPre | SubState::Start | SubState::StartPost => {
+                self.enter_signal(now, SubState::StopSigterm);
+            }
+            SubState::Running | SubState::Exited => self.enter_stop(now),
+            // Already stopping: this job ends when that does.
+            _ => {}
+        }
+        self.take()
+    }
+
+    /// A command started, as `pid`.
+    pub fn spawned(&mut self, now: Instant, role: Role, pid: u32) -> Vec<Action> {
+        self.empty = false;
+        match role {
+            Role::Main => {
+                self.main_pid = Some(pid);
+                let started_now = matches!(
+                    self.config.service_type,
+                    ServiceType::Simple | ServiceType::Exec | ServiceType::Idle
+                );
+                if self.state == SubState::Start && started_now {
+                    self.enter_start_post(now);
+                }
+            }
+            Role::Control => self.control_pid = Some(pid),
+        }
+        self.take()
+    }
+
+    /// A command couldn't be started.
+    pub fn spawn_failed(&mut self, now: Instant, role: Role) -> Vec<Action> {
+        match role {
+            Role::Main => self.main_pid = None,
+            Role::Control => self.control_pid = None,
+        }
+        self.fail(ServiceResult::Resources);
+        self.command_failed(now);
+        self.take()
+    }
+
+    /// A process the manager started for this service exited (`code`) or was killed (`signal`).
+    pub fn exited(
+        &mut self,
+        now: Instant,
+        pid: u32,
+        code: Option<i32>,
+        signal: Option<i32>,
+    ) -> Vec<Action> {
+        if Some(pid) == self.control_pid {
+            self.control_pid = None;
+            self.control_exited(now, code, signal);
+        } else if Some(pid) == self.main_pid {
+            self.main_pid = None;
+            self.main_exit = Some((code, signal));
+            self.main_exited(now, code, signal);
+        }
+        self.check_signal_state(now);
+        self.take()
+    }
+
+    /// None of the service's processes are left.
+    pub fn processes_gone(&mut self, now: Instant) -> Vec<Action> {
+        self.empty = true;
+        // A daemon whose main process isn't known is up as long as any of its processes are.
+        if self.state == SubState::Running && self.main_pid.is_none() {
+            self.enter_stop(now);
+        }
+        self.check_signal_state(now);
+        self.take()
+    }
+
+    /// `Type=forking`: the daemon the start command left behind, if one was found.
+    pub fn main_pid_found(&mut self, now: Instant, pid: Option<u32>) -> Vec<Action> {
+        if self.state == SubState::Start && self.config.service_type == ServiceType::Forking {
+            self.main_pid = pid;
+            self.enter_start_post(now);
+        }
+        self.take()
+    }
+
+    /// `Type=dbus`: the service took its `BusName=`.
+    pub fn bus_name_acquired(&mut self, now: Instant) -> Vec<Action> {
+        if self.state == SubState::Start && self.config.service_type == ServiceType::Dbus {
+            self.enter_start_post(now);
+        }
+        self.take()
+    }
+
+    /// Whether `NotifyAccess=` lets `sender` notify for this service. `in_service` is whether the
+    /// manager counts the sender as one of the service's processes.
+    #[must_use]
+    pub fn accepts_notification_from(&self, sender: u32, in_service: bool) -> bool {
+        let main = Some(sender) == self.main_pid;
+        let control = Some(sender) == self.control_pid;
+        match self.config.notify_access {
+            NotifyAccess::None => false,
+            NotifyAccess::Main => main,
+            NotifyAccess::Exec => main || control,
+            NotifyAccess::All => main || control || in_service,
+        }
+    }
+
+    /// A notification from `sender`, ignored unless [`Service::accepts_notification_from`].
+    /// `in_service` tells, for any pid, whether it is one of the service's processes: a new
+    /// `MAINPID=` must be.
+    pub fn notify(
+        &mut self,
+        now: Instant,
+        sender: u32,
+        notification: &Notification,
+        in_service: &dyn Fn(u32) -> bool,
+    ) -> Vec<Action> {
+        if !self.accepts_notification_from(sender, in_service(sender)) {
+            return Vec::new();
+        }
+        if let Some(status) = &notification.status {
+            self.status = Some(status.clone());
+        }
+        if let Some(pid) = notification.main_pid {
+            let up = matches!(
+                self.state,
+                SubState::Start | SubState::StartPost | SubState::Running
+            );
+            if up && in_service(pid) {
+                self.main_pid = Some(pid);
+            }
+        }
+        // Past the configured timeout, the service must keep extending within the interval it
+        // last gave: the deadline is the later of the configured one and the latest extension.
+        if let Some(extend) = notification.extend_timeout {
+            if let (Some(configured), Some(_)) = (self.configured_deadline, self.deadline) {
+                if self.state != SubState::AutoRestart {
+                    self.set_deadline(Some(configured.max(now + extend)));
+                }
+            }
+        }
+        if notification.ready
+            && self.state == SubState::Start
+            && self.config.service_type.notifies()
+        {
+            self.enter_start_post(now);
+        }
+        self.take()
+    }
+
+    /// The timer from the last [`Action::Timer`] fired. Early calls are ignored.
+    pub fn timer(&mut self, now: Instant) -> Vec<Action> {
+        if self.deadline.is_none_or(|d| now < d) {
+            return Vec::new();
+        }
+        self.deadline = None;
+        self.configured_deadline = None;
+        match self.state {
+            // A start, or a stop command, that took too long.
+            SubState::Condition
+            | SubState::StartPre
+            | SubState::Start
+            | SubState::StartPost
+            | SubState::Stop => {
+                self.fail(ServiceResult::Timeout);
+                self.enter_signal(now, SubState::StopSigterm);
+            }
+            SubState::StopSigterm => {
+                self.fail(ServiceResult::Timeout);
+                if self.config.send_sigkill {
+                    self.enter_signal(now, SubState::StopSigkill);
+                } else {
+                    self.enter_stop_post(now);
+                }
+            }
+            SubState::StopSigkill => self.enter_stop_post(now),
+            SubState::StopPost => {
+                self.fail(ServiceResult::Timeout);
+                self.enter_signal(now, SubState::FinalSigterm);
+            }
+            SubState::FinalSigterm if self.config.send_sigkill => {
+                self.fail(ServiceResult::Timeout);
+                self.enter_signal(now, SubState::FinalSigkill);
+            }
+            SubState::FinalSigterm | SubState::FinalSigkill => {
+                self.fail(ServiceResult::Timeout);
+                self.enter_dead(now);
+            }
+            SubState::AutoRestart => {
+                self.restarts += 1;
+                self.begin(now);
+            }
+            _ => {}
+        }
+        self.take()
+    }
+
+    fn take(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.actions)
+    }
+
+    /// Records the first failure; later ones don't replace it.
+    fn fail(&mut self, result: ServiceResult) {
+        if self.result == ServiceResult::Success {
+            self.result = result;
+        }
+    }
+
+    fn set_deadline(&mut self, deadline: Option<Instant>) {
+        if deadline.is_none() {
+            self.configured_deadline = None;
+        }
+        if self.deadline != deadline {
+            self.deadline = deadline;
+            self.actions.push(Action::Timer(deadline));
+        }
+    }
+
+    fn arm(&mut self, now: Instant, timeout: Option<Duration>) {
+        self.configured_deadline = timeout.map(|t| now + t);
+        self.set_deadline(self.configured_deadline);
+    }
+
+    fn finish_job(&mut self, result: JobResult) {
+        if self.job.take().is_some() {
+            self.actions.push(Action::JobFinished(result));
+        }
+    }
+
+    fn begin(&mut self, now: Instant) {
+        self.result = ServiceResult::Success;
+        self.main_exit = None;
+        self.stop_requested = false;
+        self.started = false;
+        self.state = SubState::Condition;
+        self.arm(now, self.config.timeout_start);
+        let commands = self.config.exec_condition.clone();
+        self.run_commands(now, commands);
+    }
+
+    /// Runs `commands` one after another as control processes; [`Service::commands_done`] follows.
+    fn run_commands(&mut self, now: Instant, commands: Vec<ExecCommand>) {
+        self.commands = commands.into();
+        self.run_next(now);
+    }
+
+    fn run_next(&mut self, now: Instant) {
+        if let Some(command) = self.commands.pop_front() {
+            if matches!(self.state, SubState::Stop | SubState::StopPost) {
+                // Each stop command gets the full stop timeout.
+                self.arm(now, self.config.timeout_stop);
+            }
+            self.current = Some(command.clone());
+            self.actions.push(Action::Spawn {
+                command,
+                role: Role::Control,
+                after_exec: true,
+            });
+        } else {
+            self.current = None;
+            self.commands_done(now);
+        }
+    }
+
+    fn commands_done(&mut self, now: Instant) {
+        match self.state {
+            SubState::Condition => {
+                self.state = SubState::StartPre;
+                let commands = self.config.exec_start_pre.clone();
+                self.run_commands(now, commands);
+            }
+            SubState::StartPre => self.enter_start(now),
+            SubState::StartPost => self.enter_running(now),
+            SubState::Stop => self.enter_signal(now, SubState::StopSigterm),
+            SubState::StopPost => self.enter_signal(now, SubState::FinalSigterm),
+            _ => {}
+        }
+    }
+
+    fn control_exited(&mut self, now: Instant, code: Option<i32>, signal: Option<i32>) {
+        let ignore = self.current.as_ref().is_some_and(|c| c.ignore_failure);
+        let ok = signal.is_none()
+            && code.is_some_and(|c| c == 0 || self.config.success_exit_status.codes.contains(&c));
+        if self.state == SubState::Start && self.config.service_type == ServiceType::Forking {
+            if ok || ignore {
+                self.actions.push(Action::FindMainPid);
+            } else {
+                self.fail(exit_result(signal));
+                self.enter_signal(now, SubState::StopSigterm);
+            }
+            return;
+        }
+        if ok || ignore {
+            self.run_next(now);
+            return;
+        }
+        match self.state {
+            // 1 to 254 skips the start without failing it (`ExecCondition=`).
+            SubState::Condition
+                if signal.is_none() && code.is_some_and(|c| (1..=254).contains(&c)) =>
+            {
+                self.commands.clear();
+                self.enter_stop_post(now);
+            }
+            // A failing start command fails the start; a failing stop command ends the stop
+            // commands, and stopping goes on.
+            SubState::Condition | SubState::StartPre | SubState::StartPost | SubState::Stop => {
+                self.fail(exit_result(signal));
+                self.commands.clear();
+                self.enter_signal(now, SubState::StopSigterm);
+            }
+            SubState::StopPost => {
+                self.fail(exit_result(signal));
+                self.run_next(now);
+            }
+            _ => {}
+        }
+    }
+
+    /// What follows a command that couldn't be started.
+    fn command_failed(&mut self, now: Instant) {
+        self.commands.clear();
+        match self.state {
+            SubState::Condition
+            | SubState::StartPre
+            | SubState::Start
+            | SubState::StartPost
+            | SubState::Stop => self.enter_signal(now, SubState::StopSigterm),
+            SubState::StopPost => self.enter_signal(now, SubState::FinalSigterm),
+            _ => {}
+        }
+    }
+
+    fn main_exited(&mut self, now: Instant, code: Option<i32>, signal: Option<i32>) {
+        let clean = self.config.is_clean_exit(code, signal);
+        match self.state {
+            SubState::Start if self.config.service_type == ServiceType::Oneshot => {
+                let ignore = self.current.as_ref().is_some_and(|c| c.ignore_failure);
+                if clean || ignore {
+                    self.run_next_main(now);
+                } else {
+                    self.fail(exit_result(signal));
+                    self.enter_signal(now, SubState::StopSigterm);
+                }
+            }
+            // Gone before it said it was ready.
+            SubState::Start => {
+                self.fail(if clean {
+                    ServiceResult::Protocol
+                } else {
+                    exit_result(signal)
+                });
+                self.enter_signal(now, SubState::StopSigterm);
+            }
+            SubState::Running => {
+                if clean && self.config.remain_after_exit {
+                    self.state = SubState::Exited;
+                } else {
+                    if !clean {
+                        self.fail(exit_result(signal));
+                    }
+                    self.enter_stop(now);
+                }
+            }
+            // During start-post the service carries on to running, which looks again; while
+            // stopping, the exit is what the stop waits for.
+            _ => {}
+        }
+    }
+
+    fn enter_start(&mut self, now: Instant) {
+        self.state = SubState::Start;
+        let mut commands: VecDeque<ExecCommand> = self.config.exec_start.clone().into();
+        let Some(first) = commands.pop_front() else {
+            // No `ExecStart=`: `RemainAfterExit=yes` with `ExecStop=` only.
+            self.enter_start_post(now);
+            return;
+        };
+        self.current = Some(first.clone());
+        let role = if self.config.service_type == ServiceType::Forking {
+            Role::Control
+        } else {
+            Role::Main
+        };
+        let after_exec = !matches!(
+            self.config.service_type,
+            ServiceType::Simple | ServiceType::Idle | ServiceType::Dbus
+        );
+        self.commands = commands;
+        self.actions.push(Action::Spawn {
+            command: first,
+            role,
+            after_exec,
+        });
+    }
+
+    /// `Type=oneshot`: the next `ExecStart=` command, each the main process in turn.
+    fn run_next_main(&mut self, now: Instant) {
+        match self.commands.pop_front() {
+            Some(command) => {
+                self.current = Some(command.clone());
+                self.actions.push(Action::Spawn {
+                    command,
+                    role: Role::Main,
+                    after_exec: true,
+                });
+            }
+            None => self.enter_start_post(now),
+        }
+    }
+
+    fn enter_start_post(&mut self, now: Instant) {
+        self.state = SubState::StartPost;
+        let commands = self.config.exec_start_post.clone();
+        self.run_commands(now, commands);
+    }
+
+    fn enter_running(&mut self, now: Instant) {
+        self.started = true;
+        self.set_deadline(None);
+        self.finish_job(JobResult::Done);
+        let alive = self.main_pid.is_some()
+            || (self.config.service_type == ServiceType::Forking && !self.empty);
+        // A main process that died while `ExecStartPost=` ran. (A oneshot's commands were judged
+        // as they ended.)
+        let died = self.config.service_type != ServiceType::Oneshot
+            && self
+                .main_exit
+                .is_some_and(|(code, signal)| !self.config.is_clean_exit(code, signal));
+        if died {
+            let (_, signal) = self.main_exit.unwrap_or_default();
+            self.fail(exit_result(signal));
+            self.enter_stop(now);
+        } else if alive {
+            self.state = SubState::Running;
+        } else if self.config.remain_after_exit {
+            self.state = SubState::Exited;
+        } else {
+            self.enter_stop(now);
+        }
+    }
+
+    fn enter_stop(&mut self, now: Instant) {
+        if !self.started {
+            self.enter_signal(now, SubState::StopSigterm);
+            return;
+        }
+        self.state = SubState::Stop;
+        let commands = self.config.exec_stop.clone();
+        self.run_commands(now, commands);
+    }
+
+    /// Signals what's left of the service, by `KillMode=`, and waits for it to go.
+    fn enter_signal(&mut self, now: Instant, state: SubState) {
+        self.state = state;
+        // `KillMode=none` signals and waits for nothing.
+        if self.signal_state_done() || self.config.kill_mode == KillMode::None {
+            self.leave_signal_state(now);
+            return;
+        }
+        let final_kill = matches!(state, SubState::StopSigkill | SubState::FinalSigkill);
+        let signal = if final_kill {
+            self.config.final_kill_signal
+        } else {
+            self.config.kill_signal
+        };
+        // `control-group` signals everything; `process`, and `mixed` until the final signal, only
+        // the main process, and a control process still running.
+        let everything = self.config.kill_mode == KillMode::ControlGroup
+            || (self.config.kill_mode == KillMode::Mixed && final_kill);
+        let mut targets = Vec::new();
+        if everything {
+            targets.push(Target::All);
+        } else {
+            if self.main_pid.is_some() {
+                targets.push(Target::Main);
+            }
+            if self.control_pid.is_some() {
+                targets.push(Target::Control);
+            }
+        }
+        for target in targets {
+            self.actions.push(Action::Kill { target, signal });
+            if !final_kill {
+                self.actions.push(Action::Kill {
+                    target,
+                    signal: SIGCONT,
+                });
+                if self.config.send_sighup {
+                    self.actions.push(Action::Kill {
+                        target,
+                        signal: SIGHUP,
+                    });
+                }
+            }
+        }
+        self.arm(now, self.config.timeout_stop);
+    }
+
+    /// Whether nothing the current signal state waits for is left.
+    fn signal_state_done(&self) -> bool {
+        let rest = match self.config.kill_mode {
+            KillMode::ControlGroup | KillMode::Mixed => !self.empty,
+            KillMode::Process | KillMode::None => false,
+        };
+        self.main_pid.is_none() && self.control_pid.is_none() && !rest
+    }
+
+    fn check_signal_state(&mut self, now: Instant) {
+        let signalling = matches!(
+            self.state,
+            SubState::StopSigterm
+                | SubState::StopSigkill
+                | SubState::FinalSigterm
+                | SubState::FinalSigkill
+        );
+        if !signalling {
+            return;
+        }
+        if self.signal_state_done() {
+            self.leave_signal_state(now);
+        } else if self.config.kill_mode == KillMode::Mixed
+            && self.main_pid.is_none()
+            && self.config.send_sigkill
+            && matches!(self.state, SubState::StopSigterm | SubState::FinalSigterm)
+        {
+            // `KillMode=mixed`: once the main process is gone, the rest get the final signal.
+            let next = if self.state == SubState::StopSigterm {
+                SubState::StopSigkill
+            } else {
+                SubState::FinalSigkill
+            };
+            self.enter_signal(now, next);
+        }
+    }
+
+    fn leave_signal_state(&mut self, now: Instant) {
+        match self.state {
+            SubState::StopSigterm | SubState::StopSigkill => self.enter_stop_post(now),
+            _ => self.enter_dead(now),
+        }
+    }
+
+    fn enter_stop_post(&mut self, now: Instant) {
+        self.state = SubState::StopPost;
+        let commands = self.config.exec_stop_post.clone();
+        self.run_commands(now, commands);
+    }
+
+    fn enter_dead(&mut self, now: Instant) {
+        self.main_pid = None;
+        self.control_pid = None;
+        let failed = self.result != ServiceResult::Success;
+        let restart = self.should_restart();
+        self.set_deadline(restart.then(|| now + self.config.restart_sec));
+        self.state = if restart {
+            SubState::AutoRestart
+        } else if failed {
+            SubState::Failed
+        } else {
+            SubState::Dead
+        };
+        let job = if failed && self.job == Some(Job::Start) {
+            JobResult::Failed
+        } else {
+            JobResult::Done
+        };
+        self.finish_job(job);
+    }
+
+    fn should_restart(&self) -> bool {
+        if self.stop_requested {
+            return false;
+        }
+        let (code, signal) = self.main_exit.unwrap_or((None, None));
+        let cause = match self.result {
+            ServiceResult::Success => match self.main_exit {
+                // A start that never ran anything (an `ExecCondition=` skip) doesn't restart.
+                None => return false,
+                Some((_, Some(_))) => ExitCause::Signal { clean: true },
+                Some(_) => ExitCause::Code { clean: true },
+            },
+            ServiceResult::Signal => ExitCause::Signal { clean: false },
+            ServiceResult::Timeout => ExitCause::Timeout,
+            ServiceResult::ExitCode | ServiceResult::Protocol | ServiceResult::Resources => {
+                ExitCause::Code { clean: false }
+            }
+        };
+        self.config.should_restart(cause, code, signal)
+    }
+}
+
+/// A failing exit's result: killed by a signal, or a failing code.
+fn exit_result(signal: Option<i32>) -> ServiceResult {
+    if signal.is_some() {
+        ServiceResult::Signal
+    } else {
+        ServiceResult::ExitCode
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loader::testdir::TempDir;
+    use crate::name::UnitName;
+    use crate::paths::{Scope, SearchPath};
+    use crate::specifier::SpecContext;
+    use crate::Loader;
+
+    /// A service from `[Service]` settings, with a fixed clock.
+    struct T {
+        service: Service,
+        t0: Instant,
+        now: Instant,
+    }
+
+    fn service(settings: &str) -> T {
+        let dir = TempDir::new();
+        dir.write("units/a.service", &format!("[Service]\n{settings}"));
+        let loader = Loader::new(SearchPath::from_dirs([dir.path().join("units")]));
+        let unit = loader.load_str("a.service").unwrap();
+        let ctx = SpecContext::for_unit(UnitName::parse("a.service").unwrap(), Scope::System);
+        let (config, warnings) = ServiceConfig::read(&unit, &ctx);
+        assert_eq!(warnings, [], "{settings}");
+        let t0 = Instant::now();
+        T {
+            service: Service::new(config),
+            t0,
+            now: t0,
+        }
+    }
+
+    impl T {
+        fn at(&mut self, secs: f64) -> Instant {
+            self.now = self.t0 + Duration::from_secs_f64(secs);
+            self.now
+        }
+
+        fn state(&self) -> &'static str {
+            self.service.state().as_str()
+        }
+
+        fn show(&self, actions: Vec<Action>) -> Vec<String> {
+            actions
+                .into_iter()
+                .map(|a| match a {
+                    Action::Spawn {
+                        command,
+                        role,
+                        after_exec,
+                    } => format!(
+                        "spawn {} {}{}",
+                        if role == Role::Main {
+                            "main"
+                        } else {
+                            "control"
+                        },
+                        command.path,
+                        if after_exec { "" } else { " (fork)" }
+                    ),
+                    Action::Kill { target, signal } => format!("kill {target:?} {signal}"),
+                    Action::Timer(Some(t)) => {
+                        format!("timer {}", (t - self.t0).as_secs_f64())
+                    }
+                    Action::Timer(None) => "timer off".into(),
+                    Action::FindMainPid => "find main pid".into(),
+                    Action::JobFinished(r) => format!("job {r:?}"),
+                })
+                .collect()
+        }
+
+        fn start(&mut self) -> Vec<String> {
+            let a = self.service.start(self.now);
+            self.show(a)
+        }
+
+        fn stop(&mut self) -> Vec<String> {
+            let a = self.service.stop(self.now);
+            self.show(a)
+        }
+
+        fn spawned(&mut self, role: Role, pid: u32) -> Vec<String> {
+            let a = self.service.spawned(self.now, role, pid);
+            self.show(a)
+        }
+
+        fn exit(&mut self, pid: u32, code: i32) -> Vec<String> {
+            let a = self.service.exited(self.now, pid, Some(code), None);
+            self.show(a)
+        }
+
+        fn killed(&mut self, pid: u32, signal: i32) -> Vec<String> {
+            let a = self.service.exited(self.now, pid, None, Some(signal));
+            self.show(a)
+        }
+
+        fn gone(&mut self) -> Vec<String> {
+            let a = self.service.processes_gone(self.now);
+            self.show(a)
+        }
+
+        fn timer(&mut self, secs: f64) -> Vec<String> {
+            let now = self.at(secs);
+            let a = self.service.timer(now);
+            self.show(a)
+        }
+
+        fn notify(&mut self, sender: u32, message: &str) -> Vec<String> {
+            let n = Notification::parse(message.as_bytes());
+            let a = self
+                .service
+                .notify(self.now, sender, &n, &|pid| (100..200).contains(&pid));
+            self.show(a)
+        }
+    }
+
+    #[test]
+    fn a_simple_service_is_up_once_forked() {
+        let mut t =
+            service("ExecStartPre=/bin/pre\nExecStart=/bin/main\nExecStartPost=/bin/post\n");
+        assert_eq!(t.state(), "dead");
+        assert_eq!(t.start(), ["timer 90", "spawn control /bin/pre"]);
+        assert_eq!(t.state(), "start-pre");
+        assert_eq!(t.service.active_state(), ActiveState::Activating);
+        assert_eq!(t.spawned(Role::Control, 10), [] as [String; 0]);
+        assert_eq!(t.service.control_pid(), Some(10));
+        assert_eq!(t.exit(10, 0), ["spawn main /bin/main (fork)"]);
+        assert_eq!(t.state(), "start");
+        assert_eq!(t.spawned(Role::Main, 11), ["spawn control /bin/post"]);
+        assert_eq!(t.state(), "start-post");
+        t.spawned(Role::Control, 12);
+        assert_eq!(t.exit(12, 0), ["timer off", "job Done"]);
+        assert_eq!(t.state(), "running");
+        assert_eq!(t.service.active_state(), ActiveState::Active);
+        assert_eq!(t.service.main_pid(), Some(11));
+        // Starting it again has nothing to do.
+        assert_eq!(t.start(), ["job Done"]);
+    }
+
+    #[test]
+    fn exec_and_notify_services_wait_for_more() {
+        let mut t = service("Type=exec\nExecStart=/bin/main\n");
+        assert_eq!(t.start(), ["timer 90", "spawn main /bin/main"]);
+        assert_eq!(t.spawned(Role::Main, 100), ["timer off", "job Done"]);
+
+        let mut t = service("Type=notify\nExecStart=/bin/main\nTimeoutStartSec=10\n");
+        assert_eq!(t.start(), ["timer 10", "spawn main /bin/main"]);
+        assert_eq!(t.spawned(Role::Main, 100), [] as [String; 0]);
+        assert_eq!(t.state(), "start");
+        // NotifyAccess=main is implied: another process isn't heard.
+        assert_eq!(t.notify(150, "READY=1"), [] as [String; 0]);
+        t.at(5.0);
+        assert_eq!(
+            t.notify(100, "STATUS=loading\nEXTEND_TIMEOUT_USEC=20000000"),
+            ["timer 25"]
+        );
+        assert_eq!(t.service.status(), Some("loading"));
+        // The extension is from now: a shorter one later pulls the deadline back in, but never
+        // before the configured timeout.
+        assert_eq!(t.notify(100, "EXTEND_TIMEOUT_USEC=1000000"), ["timer 10"]);
+        t.at(12.0);
+        assert_eq!(t.notify(100, "EXTEND_TIMEOUT_USEC=3000000"), ["timer 15"]);
+        assert_eq!(
+            t.notify(100, "EXTEND_TIMEOUT_USEC=3000000"),
+            [] as [String; 0]
+        );
+        assert_eq!(
+            t.notify(100, "MAINPID=999\nREADY=1"),
+            ["timer off", "job Done"]
+        );
+        // MAINPID= must name one of the service's processes.
+        assert_eq!(t.service.main_pid(), Some(100));
+        assert_eq!(t.state(), "running");
+        t.notify(100, "MAINPID=150");
+        assert_eq!(t.service.main_pid(), Some(150));
+        // READY=1 again changes nothing, and with no timeout running an extension has none to extend.
+        assert_eq!(
+            t.notify(150, "READY=1\nEXTEND_TIMEOUT_USEC=5000000"),
+            [] as [String; 0]
+        );
+    }
+
+    #[test]
+    fn a_notify_service_that_exits_before_it_is_ready_fails() {
+        let mut t = service("Type=notify\nExecStart=/bin/main\nExecStopPost=/bin/clean\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        // What it left behind is signalled; the start deadline (90s) carries over as the stop's.
+        assert_eq!(t.exit(100, 0), ["kill All 15", "kill All 18"]);
+        assert_eq!(t.state(), "stop-sigterm");
+        assert_eq!(t.gone(), ["spawn control /bin/clean"]);
+        assert_eq!(t.state(), "stop-post");
+        assert_eq!(t.service.result(), ServiceResult::Protocol);
+        t.spawned(Role::Control, 101);
+        t.exit(101, 0);
+        assert_eq!(t.gone(), ["timer off", "job Failed"]);
+        assert_eq!(t.state(), "failed");
+        assert_eq!(t.service.result().as_str(), "protocol");
+        assert_eq!(t.service.main_exit(), Some((Some(0), None)));
+    }
+
+    #[test]
+    fn notify_access() {
+        let accepts = |access: &str, sender: u32, in_service: bool| {
+            let mut t = service(&format!(
+                "Type=notify\nExecStart=/bin/main\nNotifyAccess={access}\n"
+            ));
+            t.start();
+            t.spawned(Role::Main, 100);
+            t.service.control_pid = Some(101);
+            t.service.accepts_notification_from(sender, in_service)
+        };
+        assert!(!accepts("none", 100, true));
+        assert!(accepts("main", 100, true));
+        assert!(!accepts("main", 101, true));
+        assert!(accepts("exec", 101, true));
+        assert!(!accepts("exec", 102, true));
+        assert!(accepts("all", 102, true));
+        assert!(accepts("all", 100, false));
+        assert!(accepts("all", 101, false));
+        assert!(!accepts("all", 102, false));
+    }
+
+    #[test]
+    fn oneshot_runs_its_commands_in_turn() {
+        let mut t = service(
+            "Type=oneshot\nExecStart=/bin/one\nExecStart=-/bin/two\nExecStart=/bin/three\nRemainAfterExit=yes\n",
+        );
+        // Oneshot has no start timeout by default.
+        assert_eq!(t.start(), ["spawn main /bin/one"]);
+        t.spawned(Role::Main, 100);
+        assert_eq!(t.exit(100, 0), ["spawn main /bin/two"]);
+        t.spawned(Role::Main, 101);
+        // `-`: its failure is ignored.
+        assert_eq!(t.exit(101, 1), ["spawn main /bin/three"]);
+        t.spawned(Role::Main, 102);
+        assert_eq!(t.exit(102, 0), ["job Done"]);
+        assert_eq!(t.state(), "exited");
+        assert_eq!(t.service.active_state(), ActiveState::Active);
+
+        // Without RemainAfterExit=, it goes down once done, and the start still succeeded.
+        let mut t = service("Type=oneshot\nExecStart=/bin/one\nExecStop=/bin/stop\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        assert_eq!(
+            t.exit(100, 0),
+            ["job Done", "timer 90", "spawn control /bin/stop"]
+        );
+        assert_eq!(t.state(), "stop");
+        t.spawned(Role::Control, 101);
+        t.exit(101, 0);
+        assert_eq!(t.gone(), ["timer off"]);
+        assert_eq!(t.state(), "dead");
+
+        // A failing command fails it.
+        let mut t = service("Type=oneshot\nExecStart=/bin/one\nExecStart=/bin/two\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        assert_eq!(t.exit(100, 3), ["kill All 15", "kill All 18", "timer 90"]);
+        assert_eq!(t.gone(), ["timer off", "job Failed"]);
+        assert_eq!(t.service.result(), ServiceResult::ExitCode);
+    }
+
+    #[test]
+    fn a_service_without_exec_start_just_remains() {
+        let mut t = service("RemainAfterExit=yes\nExecStop=/bin/stop\n");
+        assert_eq!(t.start(), ["job Done"]);
+        assert_eq!(t.state(), "exited");
+        assert_eq!(t.stop(), ["timer 90", "spawn control /bin/stop"]);
+    }
+
+    #[test]
+    fn forking_and_dbus_services() {
+        let mut t = service("Type=forking\nExecStart=/bin/daemon\n");
+        assert_eq!(t.start(), ["timer 90", "spawn control /bin/daemon"]);
+        t.spawned(Role::Control, 100);
+        assert_eq!(t.exit(100, 0), ["find main pid"]);
+        let a = t.service.main_pid_found(t.now, Some(101));
+        assert_eq!(t.show(a), ["timer off", "job Done"]);
+        assert_eq!(t.service.main_pid(), Some(101));
+        assert_eq!(t.state(), "running");
+
+        // Without a main pid, it is up while any of its processes are.
+        let mut t = service("Type=forking\nExecStart=/bin/daemon\n");
+        t.start();
+        t.spawned(Role::Control, 100);
+        t.exit(100, 0);
+        t.service.main_pid_found(t.now, None);
+        assert_eq!(t.state(), "running");
+        assert_eq!(t.gone(), [] as [String; 0]);
+        assert_eq!(t.state(), "dead");
+
+        // A start command that fails fails the start.
+        let mut t = service("Type=forking\nExecStart=/bin/daemon\n");
+        t.start();
+        t.spawned(Role::Control, 100);
+        t.exit(100, 1);
+        assert_eq!(t.state(), "stop-sigterm");
+
+        let mut t = service(
+            "Type=dbus\nBusName=org.example.A\nExecStart=/bin/main\nExecStartPost=/bin/post\n",
+        );
+        assert_eq!(t.start(), ["timer 90", "spawn main /bin/main (fork)"]);
+        assert_eq!(t.spawned(Role::Main, 100), [] as [String; 0]);
+        // Not a forking service: a found pid means nothing.
+        let a = t.service.main_pid_found(t.now, Some(5));
+        assert_eq!(a, []);
+        let a = t.service.bus_name_acquired(t.now);
+        assert_eq!(t.show(a), ["spawn control /bin/post"]);
+        t.spawned(Role::Control, 101);
+        assert_eq!(t.exit(101, 0), ["timer off", "job Done"]);
+        // Out of turn, these do nothing.
+        let a = t.service.bus_name_acquired(t.now);
+        assert_eq!(a, []);
+        let a = t.service.main_pid_found(t.now, Some(5));
+        assert_eq!(a, []);
+        assert_eq!(t.service.main_pid(), Some(100));
+
+        // A forking service that is up ignores a late pid and bus name.
+        let mut t = service("Type=forking\nExecStart=/bin/daemon\nExecStartPost=/bin/post\n");
+        t.start();
+        t.spawned(Role::Control, 100);
+        t.exit(100, 0);
+        // The bus name is no forking service's business.
+        let a = t.service.bus_name_acquired(t.now);
+        assert_eq!(a, []);
+        t.service.main_pid_found(t.now, Some(101));
+        t.spawned(Role::Control, 102);
+        t.exit(102, 0);
+        assert_eq!(t.state(), "running");
+        let a = t.service.main_pid_found(t.now, Some(7));
+        assert_eq!(a, []);
+        assert_eq!(t.service.main_pid(), Some(101));
+    }
+
+    #[test]
+    fn a_failing_start_skips_exec_stop_and_runs_exec_stop_post() {
+        let mut t = service(
+            "ExecStartPre=/bin/pre\nExecStart=/bin/main\nExecStop=/bin/stop\nExecStopPost=/bin/post\n",
+        );
+        t.start();
+        t.spawned(Role::Control, 10);
+        assert_eq!(t.exit(10, 1), ["kill All 15", "kill All 18"]);
+        assert_eq!(t.gone(), ["spawn control /bin/post"]);
+        assert_eq!(t.state(), "stop-post");
+        t.spawned(Role::Control, 11);
+        t.exit(11, 0);
+        assert_eq!(t.gone(), ["timer off", "job Failed"]);
+        assert_eq!(t.state(), "failed");
+        assert_eq!(t.service.active_state().as_str(), "failed");
+    }
+
+    #[test]
+    fn exec_condition_can_skip_a_start() {
+        let mut t = service("ExecCondition=/bin/check\nExecStart=/bin/main\nExecStopPost=/bin/post\nRestart=always\n");
+        assert_eq!(t.start(), ["timer 90", "spawn control /bin/check"]);
+        assert_eq!(t.state(), "condition");
+        t.spawned(Role::Control, 10);
+        assert_eq!(t.exit(10, 1), ["spawn control /bin/post"]);
+        t.spawned(Role::Control, 11);
+        t.exit(11, 0);
+        // A skip isn't a failure, and doesn't restart.
+        assert_eq!(t.gone(), ["timer off", "job Done"]);
+        assert_eq!(t.state(), "dead");
+
+        let mut t = service("ExecCondition=/bin/check\nExecStart=/bin/main\n");
+        t.start();
+        t.spawned(Role::Control, 10);
+        t.exit(10, 255);
+        t.gone();
+        assert_eq!(t.state(), "failed");
+
+        let mut t = service("ExecCondition=/bin/check\nExecStart=/bin/main\n");
+        t.start();
+        t.spawned(Role::Control, 10);
+        assert_eq!(t.exit(10, 0), ["spawn main /bin/main (fork)"]);
+    }
+
+    #[test]
+    fn stopping_runs_exec_stop_then_signals_what_is_left() {
+        let mut t = service(
+            "ExecStart=/bin/main\nExecStop=/bin/stop\nExecStopPost=/bin/post\nSendSIGHUP=yes\nTimeoutStopSec=5\n",
+        );
+        t.start();
+        t.spawned(Role::Main, 100);
+        assert_eq!(t.stop(), ["timer 5", "spawn control /bin/stop"]);
+        assert_eq!(t.service.active_state(), ActiveState::Deactivating);
+        t.spawned(Role::Control, 101);
+        // The stop command's failure doesn't stop the stop.
+        assert_eq!(t.exit(101, 1), ["kill All 15", "kill All 18", "kill All 1"]);
+        assert_eq!(t.state(), "stop-sigterm");
+        assert_eq!(t.killed(100, 15), [] as [String; 0]);
+        assert_eq!(t.gone(), ["spawn control /bin/post"]);
+        t.spawned(Role::Control, 102);
+        t.exit(102, 0);
+        assert_eq!(t.gone(), ["timer off", "job Done"]);
+        // A stop job's own result: the service failed, as ExecStop= did.
+        assert_eq!(t.state(), "failed");
+        assert_eq!(t.stop(), ["job Done"]);
+    }
+
+    #[test]
+    fn what_does_not_stop_in_time_is_killed() {
+        let mut t = service("ExecStart=/bin/main\nTimeoutStopSec=5\nFinalKillSignal=SIGQUIT\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        assert_eq!(t.stop(), ["kill All 15", "kill All 18", "timer 5"]);
+        // Early timer calls are ignored.
+        assert_eq!(t.timer(4.0), [] as [String; 0]);
+        assert_eq!(t.timer(5.0), ["kill All 3", "timer 10"]);
+        assert_eq!(t.state(), "stop-sigkill");
+        // Still there: stop-post runs, and the final round of signals.
+        assert_eq!(t.timer(10.0), ["kill All 15", "kill All 18", "timer 15"]);
+        assert_eq!(t.state(), "final-sigterm");
+        assert_eq!(t.timer(15.0), ["kill All 3", "timer 20"]);
+        assert_eq!(t.state(), "final-sigkill");
+        // Given up on.
+        assert_eq!(t.timer(20.0), ["job Done"]);
+        assert_eq!(t.state(), "failed");
+        assert_eq!(t.service.result(), ServiceResult::Timeout);
+
+        let mut t = service("ExecStart=/bin/main\nTimeoutStopSec=5\nSendSIGKILL=no\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.stop();
+        assert_eq!(t.timer(5.0), ["kill All 15", "kill All 18", "timer 10"]);
+        assert_eq!(t.timer(10.0), ["job Done"]);
+    }
+
+    #[test]
+    fn kill_modes() {
+        let stop = |mode: &str| {
+            let mut t = service(&format!("ExecStart=/bin/main\nKillMode={mode}\n"));
+            t.start();
+            t.spawned(Role::Main, 100);
+            t.stop()
+        };
+        assert_eq!(
+            stop("process"),
+            ["kill Main 15", "kill Main 18", "timer 90"]
+        );
+        assert_eq!(stop("none"), ["job Done"]);
+        assert_eq!(stop("mixed"), ["kill Main 15", "kill Main 18", "timer 90"]);
+
+        // Mixed: once the main process is gone, the rest get the final signal at once.
+        let mut t = service("ExecStart=/bin/main\nKillMode=mixed\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.stop();
+        assert_eq!(t.exit(100, 0), ["kill All 9"]);
+        assert_eq!(t.state(), "stop-sigkill");
+        assert_eq!(t.gone(), ["timer off", "job Done"]);
+        assert_eq!(t.state(), "dead");
+
+        // Process: the main process is all it waits for.
+        let mut t = service("ExecStart=/bin/main\nKillMode=process\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.stop();
+        assert_eq!(t.exit(100, 0), ["timer off", "job Done"]);
+    }
+
+    #[test]
+    fn restart_follows_restart_and_restart_sec() {
+        let mut t = service("ExecStart=/bin/main\nRestart=on-failure\nRestartSec=2\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.at(1.0);
+        assert_eq!(t.exit(100, 1), ["kill All 15", "kill All 18", "timer 91"]);
+        assert_eq!(t.gone(), ["timer 3"]);
+        assert_eq!(t.state(), "auto-restart");
+        assert_eq!(t.service.active_state(), ActiveState::Activating);
+        assert_eq!(t.service.result(), ServiceResult::ExitCode);
+        assert_eq!(t.timer(3.0), ["timer 93", "spawn main /bin/main (fork)"]);
+        assert_eq!(t.service.restarts(), 1);
+        assert_eq!(t.service.result(), ServiceResult::Success);
+        t.spawned(Role::Main, 101);
+        assert_eq!(t.state(), "running");
+
+        // A clean exit doesn't restart on-failure.
+        t.exit(101, 0);
+        t.gone();
+        assert_eq!(t.state(), "dead");
+
+        // Killed by a signal.
+        let mut t = service("ExecStart=/bin/main\nRestart=on-abnormal\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.killed(100, 9);
+        t.gone();
+        assert_eq!(t.state(), "auto-restart");
+        assert_eq!(t.service.result().as_str(), "signal");
+        assert_eq!(t.service.main_exit(), Some((None, Some(9))));
+        // A stop while waiting to restart ends it.
+        assert_eq!(t.stop(), ["timer off", "job Done"]);
+        assert_eq!(t.state(), "dead");
+
+        // A requested stop never restarts.
+        let mut t = service("ExecStart=/bin/main\nRestart=always\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.stop();
+        t.killed(100, 15);
+        t.gone();
+        assert_eq!(t.state(), "dead");
+        // A start from auto-restart or failed starts over.
+        let mut t = service("ExecStart=/bin/main\nRestart=always\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.exit(100, 0);
+        t.gone();
+        assert_eq!(t.state(), "auto-restart");
+        assert_eq!(t.start(), ["timer 90", "spawn main /bin/main (fork)"]);
+        assert_eq!(t.service.restarts(), 0);
+    }
+
+    #[test]
+    fn remain_after_exit_keeps_a_cleanly_exited_service_up() {
+        let mut t = service("ExecStart=/bin/main\nRemainAfterExit=yes\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        assert_eq!(t.exit(100, 0), [] as [String; 0]);
+        assert_eq!(t.state(), "exited");
+        // But not one that failed.
+        let mut t = service("ExecStart=/bin/main\nRemainAfterExit=yes\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.exit(100, 2);
+        t.gone();
+        assert_eq!(t.state(), "failed");
+    }
+
+    #[test]
+    fn a_start_that_takes_too_long_fails() {
+        let mut t =
+            service("Type=notify\nExecStart=/bin/main\nTimeoutStartSec=3\nRestart=on-failure\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        assert_eq!(t.timer(3.0), ["kill All 15", "kill All 18", "timer 93"]);
+        t.killed(100, 15);
+        assert_eq!(t.gone(), ["timer 3.1", "job Failed"]);
+        assert_eq!(t.service.result(), ServiceResult::Timeout);
+    }
+
+    #[test]
+    fn stopping_a_start_cancels_it() {
+        let mut t = service(
+            "ExecStartPre=/bin/pre\nExecStart=/bin/main\nExecStop=/bin/stop\nKillMode=process\n",
+        );
+        t.start();
+        t.spawned(Role::Control, 10);
+        assert_eq!(
+            t.stop(),
+            ["job Canceled", "kill Control 15", "kill Control 18"]
+        );
+        t.killed(10, 15);
+        assert_eq!(t.state(), "dead");
+    }
+
+    #[test]
+    fn commands_that_cannot_start_fail_the_service() {
+        let mut t = service("ExecStart=/bin/missing\n");
+        t.start();
+        let a = t.service.spawn_failed(t.now, Role::Main);
+        assert_eq!(t.show(a), ["timer off", "job Failed"]);
+        assert_eq!(t.service.result(), ServiceResult::Resources);
+        assert_eq!(t.service.result().as_str(), "resources");
+
+        // In stop-post, the rest of the service still goes down.
+        let mut t =
+            service("ExecStart=/bin/main\nExecStopPost=/bin/missing\nExecStopPost=/bin/never\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.stop();
+        t.killed(100, 15);
+        t.gone();
+        let a = t.service.spawn_failed(t.now, Role::Control);
+        assert_eq!(t.show(a), ["timer off", "job Done"]);
+    }
+
+    #[test]
+    fn a_main_process_that_dies_during_start_post_fails_the_start() {
+        let mut t = service("ExecStart=/bin/main\nExecStartPost=/bin/post\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.spawned(Role::Control, 101);
+        t.exit(100, 4);
+        assert_eq!(t.state(), "start-post");
+        assert_eq!(
+            t.exit(101, 0),
+            [
+                "timer off",
+                "job Done",
+                "kill All 15",
+                "kill All 18",
+                "timer 90"
+            ]
+        );
+        assert_eq!(t.service.result(), ServiceResult::ExitCode);
+    }
+
+    #[test]
+    fn exit_status_settings_apply() {
+        let mut t = service("ExecStart=/bin/main\nSuccessExitStatus=3\nRestart=on-failure\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.exit(100, 3);
+        t.gone();
+        assert_eq!(t.state(), "dead");
+        // A pid the service doesn't know is ignored.
+        assert_eq!(t.exit(555, 1), [] as [String; 0]);
+    }
+
+    #[test]
+    fn names() {
+        for (state, name, active) in [
+            (SubState::Dead, "dead", "inactive"),
+            (SubState::Condition, "condition", "activating"),
+            (SubState::StartPre, "start-pre", "activating"),
+            (SubState::Start, "start", "activating"),
+            (SubState::StartPost, "start-post", "activating"),
+            (SubState::Running, "running", "active"),
+            (SubState::Exited, "exited", "active"),
+            (SubState::Stop, "stop", "deactivating"),
+            (SubState::StopSigterm, "stop-sigterm", "deactivating"),
+            (SubState::StopSigkill, "stop-sigkill", "deactivating"),
+            (SubState::StopPost, "stop-post", "deactivating"),
+            (SubState::FinalSigterm, "final-sigterm", "deactivating"),
+            (SubState::FinalSigkill, "final-sigkill", "deactivating"),
+            (SubState::Failed, "failed", "failed"),
+            (SubState::AutoRestart, "auto-restart", "activating"),
+        ] {
+            assert_eq!(state.as_str(), name);
+            assert_eq!(state.active_state().as_str(), active, "{name}");
+        }
+        for (result, name) in [
+            (ServiceResult::Success, "success"),
+            (ServiceResult::ExitCode, "exit-code"),
+            (ServiceResult::Signal, "signal"),
+            (ServiceResult::Timeout, "timeout"),
+            (ServiceResult::Protocol, "protocol"),
+            (ServiceResult::Resources, "resources"),
+        ] {
+            assert_eq!(result.as_str(), name);
+        }
+        assert_eq!(ActiveState::Inactive.as_str(), "inactive");
+    }
+
+    #[test]
+    fn stop_post_commands_run_on_through_failures_and_timeouts() {
+        let mut t = service(
+            "ExecStart=/bin/main\nExecStopPost=/bin/one\nExecStopPost=/bin/two\nTimeoutStopSec=5\n",
+        );
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.stop();
+        t.killed(100, 15);
+        assert_eq!(t.gone(), ["spawn control /bin/one"]);
+        t.spawned(Role::Control, 101);
+        // A failing stop-post command doesn't stop the next one.
+        assert_eq!(t.exit(101, 1), ["spawn control /bin/two"]);
+        assert_eq!(t.service.result(), ServiceResult::ExitCode);
+        t.spawned(Role::Control, 102);
+        // One that takes too long is signalled with the rest.
+        assert_eq!(t.timer(5.0), ["kill All 15", "kill All 18", "timer 10"]);
+        assert_eq!(t.state(), "final-sigterm");
+        t.killed(102, 15);
+        t.gone();
+        assert_eq!(t.state(), "failed");
+    }
+
+    #[test]
+    fn a_control_process_killed_by_a_signal_has_failed() {
+        let mut t = service("ExecStartPre=/bin/pre\nExecStart=/bin/main\n");
+        t.start();
+        t.spawned(Role::Control, 10);
+        assert_eq!(t.killed(10, 9), ["kill All 15", "kill All 18"]);
+        assert_eq!(t.service.result(), ServiceResult::Signal);
+    }
+}
