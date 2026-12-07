@@ -3,22 +3,29 @@
 //! - The **fragment** is the first file named after the unit on the search path. An instance with no
 //!   file of its own uses its template's (`foo@bar.service` falls back to `foo@.service`).
 //! - A fragment that is a symlink to `/dev/null`, or an empty file, **masks** the unit.
-//! - A symlink to a file with another name is an **alias**: the unit is loaded under the target's name,
-//!   and the link's name is one of its names.
+//! - A symlink whose target is in a directory on the search path, under another name of the same type,
+//!   is an **alias**: the unit is loaded under the target's name, found on the search path as usual
+//!   (the target file itself need not exist), and the link's name is one of its names. A symlink that
+//!   leads out of the search path is a **linked unit file**: it is followed for the contents, and the
+//!   unit keeps the link's name.
+//! - A unit knows **every alias** on the search path, whichever name it was asked for:
+//!   `gdm.service` loaded as itself still has `display-manager.service` among its names, and a
+//!   template's aliases (`foo@.service` linked to `bar@.service`) are aliases of each instance.
 //! - **Drop-ins** are `*.conf` files in `<name>.d/` directories, for every name of the unit, its
 //!   template, its dash prefixes (`foo-.service.d/` applies to `foo-bar.service`) and its type
 //!   (`service.d/`). They apply in file-name order whichever directory they are in. Of two with the
 //!   same file name, the one in the higher-priority directory wins (and, in the same directory, the
 //!   one for the more specific name). A drop-in linked to `/dev/null` masks lower ones of that name.
-//! - `<name>.wants/`, `.requires/` and `.upholds/` directories add dependencies.
+//! - `<name>.wants/`, `.requires/` and `.upholds/` directories add dependencies, for every name.
 //!
-//! Not done here yet: aliases found only by scanning other directories (systemd learns that `gdm.service`
-//! is also `display-manager.service` from the symlink, even when asked for `gdm.service`), and
-//! `[Install] Alias=`, which only matters for enabling.
+//! A [`Loader`] reads the alias links once, on its first load, as systemd does at `daemon-reload`;
+//! make a new one after the unit files change. Not done here: `[Install] Alias=`, which only matters
+//! for enabling.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::name::{NameError, UnitName};
 use crate::paths::SearchPath;
@@ -156,11 +163,19 @@ impl LoadedUnit {
 #[derive(Clone, Debug)]
 pub struct Loader {
     path: SearchPath,
+    /// Unit name to the names linked to it as aliases, read on first use.
+    aliases: OnceLock<BTreeMap<UnitName, BTreeSet<UnitName>>>,
 }
+
+/// How deep a chain of alias links may go before the unit is reported as unreadable.
+const MAX_ALIAS_DEPTH: usize = 16;
 
 impl Loader {
     pub fn new(path: SearchPath) -> Loader {
-        Loader { path }
+        Loader {
+            path,
+            aliases: OnceLock::new(),
+        }
     }
 
     pub fn search_path(&self) -> &SearchPath {
@@ -173,20 +188,18 @@ impl Loader {
     }
 
     pub fn load(&self, name: &UnitName) -> LoadedUnit {
-        let found = match self.find_fragment(name) {
+        let found = match self.find_fragment(name, 0) {
             Found::Fragment { id, file } => (id, file),
-            Found::Masked => return self.finish(LoadedUnit::empty(name, LoadState::Masked), name),
-            Found::Nothing => {
-                return self.finish(LoadedUnit::empty(name, LoadState::NotFound), name)
-            }
+            Found::Masked => return self.finish(self.empty(name, LoadState::Masked), name),
+            Found::Nothing => return self.finish(self.empty(name, LoadState::NotFound), name),
             Found::Unreadable(e) => {
-                return self.finish(LoadedUnit::empty(name, LoadState::Error(e)), name)
+                return self.finish(self.empty(name, LoadState::Error(e)), name)
             }
         };
         let (id, file) = found;
-        let mut unit = LoadedUnit::empty(&id, LoadState::Loaded);
-        if &id != name {
-            unit.names.push(name.clone());
+        let mut unit = self.empty(&id, LoadState::Loaded);
+        if !unit.names.contains(name) {
+            unit.names.insert(1, name.clone());
         }
         match fs::read_to_string(&file) {
             Ok(text) => add_file(&mut unit, &file, &text),
@@ -194,6 +207,115 @@ impl Loader {
         }
         unit.fragment = Some(file);
         self.finish(unit, name)
+    }
+
+    /// An empty unit named `id`, with every alias the search path links to it.
+    fn empty(&self, id: &UnitName, state: LoadState) -> LoadedUnit {
+        let mut unit = LoadedUnit::empty(id, state);
+        for alias in self.aliases_of(id) {
+            if !unit.names.contains(&alias) {
+                unit.names.push(alias);
+            }
+        }
+        unit
+    }
+
+    /// The names linked to `id` as aliases, directly or through other aliases, sorted. An instance
+    /// also gets its template's aliases, instantiated (`systemd.unit(5)`: a template alias "applies
+    /// to all instances of the template").
+    pub fn aliases_of(&self, id: &UnitName) -> Vec<UnitName> {
+        let index = self.aliases.get_or_init(|| self.read_aliases());
+        let mut out: BTreeSet<UnitName> = BTreeSet::new();
+        let mut todo = vec![id.clone()];
+        while let Some(name) = todo.pop() {
+            let mut direct: Vec<UnitName> =
+                index.get(&name).into_iter().flatten().cloned().collect();
+            if let Some(template) = name.template() {
+                direct.extend(
+                    index
+                        .get(&template)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|t| t.instantiate(name.instance())),
+                );
+            }
+            for alias in direct {
+                if &alias != id && out.insert(alias.clone()) {
+                    todo.push(alias);
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Every alias link on the search path, as target name to link names. Only the link that loading
+    /// its name would find counts: a file of the same name in a higher-priority directory hides it.
+    fn read_aliases(&self) -> BTreeMap<UnitName, BTreeSet<UnitName>> {
+        let mut index: BTreeMap<UnitName, BTreeSet<UnitName>> = BTreeMap::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for dir in self.path.dirs() {
+            let Ok(rd) = fs::read_dir(dir) else { continue };
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(fs::DirEntry::file_name);
+            for entry in entries {
+                let file_name = entry.file_name().to_string_lossy().into_owned();
+                let Ok(name) = UnitName::parse(&file_name) else {
+                    continue;
+                };
+                if seen.contains(&file_name) {
+                    continue;
+                }
+                let is_link = entry.file_type().is_ok_and(|t| t.is_symlink());
+                if !is_link {
+                    if entry.file_type().is_ok_and(|t| t.is_file()) {
+                        seen.insert(file_name);
+                    }
+                    continue;
+                }
+                match self.link_kind(dir, &entry.path()) {
+                    Link::Alias(target) => {
+                        seen.insert(file_name);
+                        if let Some(target) = alias_target(&target, &name, &name) {
+                            index.entry(target).or_default().insert(name);
+                        }
+                    }
+                    Link::Mask => {
+                        seen.insert(file_name);
+                    }
+                    // A dangling linked file is skipped when loading, so it hides nothing.
+                    Link::Linked => {
+                        if fs::metadata(entry.path()).is_ok() {
+                            seen.insert(file_name);
+                        }
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    /// What the top-level symlink `link` in `dir` means (`systemd.unit(5)`, "linked unit files"
+    /// versus "unit file aliases").
+    fn link_kind(&self, dir: &Path, link: &Path) -> Link {
+        let Ok(target) = fs::read_link(link) else {
+            return Link::Linked;
+        };
+        let absolute = normalize(&dir.join(&target));
+        // A link that only reaches /dev/null through other links is followed as a linked file, and
+        // masks when loading resolves it.
+        if absolute == Path::new("/dev/null") {
+            return Link::Mask;
+        }
+        let in_path = absolute
+            .parent()
+            .is_some_and(|p| self.path.rank(p).is_some());
+        let target_name = absolute
+            .file_name()
+            .and_then(|n| UnitName::parse(&n.to_string_lossy()).ok());
+        match target_name {
+            Some(t) if in_path && link.file_name() != absolute.file_name() => Link::Alias(t),
+            _ => Link::Linked,
+        }
     }
 
     /// Adds drop-ins and dependency directories. Done for masked and missing units too: systemd still
@@ -213,8 +335,14 @@ impl Loader {
             }
         }
         let mut all_names = names.clone();
-        if let Some(t) = requested.template() {
-            all_names.push(t);
+        for t in names
+            .iter()
+            .chain([requested])
+            .filter_map(UnitName::template)
+        {
+            if !all_names.contains(&t) {
+                all_names.push(t);
+            }
         }
         let instance = requested
             .is_instance()
@@ -235,7 +363,10 @@ impl Loader {
         unit
     }
 
-    fn find_fragment(&self, name: &UnitName) -> Found {
+    fn find_fragment(&self, name: &UnitName, depth: usize) -> Found {
+        if depth > MAX_ALIAS_DEPTH {
+            return Found::Unreadable(format!("{name}: too many levels of aliases"));
+        }
         let mut candidates = vec![name.clone()];
         candidates.extend(name.template());
         for candidate in &candidates {
@@ -244,6 +375,17 @@ impl Loader {
                 let Ok(meta) = fs::symlink_metadata(&path) else {
                     continue;
                 };
+                if meta.file_type().is_symlink() {
+                    match self.link_kind(dir, &path) {
+                        Link::Mask => return Found::Masked,
+                        Link::Alias(target) => {
+                            if let Some(id) = alias_target(&target, name, candidate) {
+                                return self.find_fragment(&id, depth + 1);
+                            }
+                        }
+                        Link::Linked => {}
+                    }
+                }
                 let resolved = match fs::canonicalize(&path) {
                     Ok(r) => r,
                     // A dangling link names nothing; keep looking, as for a missing file.
@@ -262,13 +404,10 @@ impl Loader {
                 if target_meta.len() == 0 {
                     return Found::Masked;
                 }
-                let mut id = name.clone();
-                if meta.file_type().is_symlink() {
-                    if let Some(alias) = alias_target(&resolved, name, candidate) {
-                        id = alias;
-                    }
-                }
-                return Found::Fragment { id, file: resolved };
+                return Found::Fragment {
+                    id: name.clone(),
+                    file: resolved,
+                };
             }
         }
         Found::Nothing
@@ -399,22 +538,47 @@ enum Found {
     Unreadable(String),
 }
 
-/// If `resolved` (the target of the link found for `candidate`) has another valid unit name of the
-/// same type, the unit is that name. An instance that resolved through its template's link to another
-/// template keeps its instance.
-fn alias_target(resolved: &Path, requested: &UnitName, candidate: &UnitName) -> Option<UnitName> {
-    let target = UnitName::parse(&resolved.file_name()?.to_string_lossy()).ok()?;
-    if target.ty() != requested.ty() || &target == candidate {
+/// What a top-level symlink on the search path is.
+enum Link {
+    /// To `/dev/null`.
+    Mask,
+    /// To a unit name in a directory on the search path.
+    Alias(UnitName),
+    /// Out of the search path, or to a file of the same name: followed for the contents only.
+    Linked,
+}
+
+/// The unit `candidate` (found as a link to `target` while loading `requested`) is an alias of, if
+/// the link is a valid alias: same type, and a template only for a template or an instance. An
+/// instance that resolved through its template's link to another template keeps its instance.
+fn alias_target(target: &UnitName, requested: &UnitName, candidate: &UnitName) -> Option<UnitName> {
+    if target.ty() != requested.ty() || target == candidate {
         return None;
     }
-    if requested.is_instance() && target.is_template() {
-        return target.instantiate(requested.instance());
-    }
-    // A link from an instance or plain name to a template has nothing to fill it with.
     if target.is_template() {
-        return None;
+        if requested.is_instance() {
+            return target.instantiate(requested.instance());
+        }
+        // A template may be aliased by another template; a plain name has no instance to fill one.
+        return requested.is_template().then(|| target.clone());
     }
-    Some(target)
+    Some(target.clone())
+}
+
+/// `path` with `.` and `..` resolved without touching the file system, as a symlink's target is read
+/// relative to its directory.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// A link to `/dev/null` or an empty file. `/dev/null` reports a length of zero too.
@@ -808,5 +972,159 @@ mod tests {
         // A directory named like a unit is not a fragment.
         fs::create_dir_all(t.path().join("etc/d.service")).unwrap();
         assert_eq!(l.load_str("d.service").unwrap().state, LoadState::NotFound);
+    }
+
+    fn names(u: &LoadedUnit) -> Vec<String> {
+        u.names.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn a_unit_loaded_by_its_own_name_knows_its_aliases() {
+        let (t, l) = setup();
+        let gdm = t.write("usr/gdm.service", "[Unit]\nDescription=GDM\n");
+        t.link("etc/display-manager.service", &gdm);
+        t.link("usr/zz-other.service", "gdm.service");
+        t.write(
+            "etc/display-manager.service.d/a.conf",
+            "[Unit]\nDescription=by alias\n",
+        );
+        t.write("usr/zz-other.service.wants/x.service", "");
+        t.write("usr/zz-other.service.requires/y.service", "");
+        t.write("usr/zz-other.service.upholds/z.service", "");
+        let u = l.load_str("gdm.service").unwrap();
+        assert_eq!(
+            names(&u),
+            ["gdm.service", "display-manager.service", "zz-other.service"]
+        );
+        assert_eq!(u.value("Unit", "Description"), Some("by alias"));
+        assert_eq!(u.wants_dir, [UnitName::parse("x.service").unwrap()]);
+        assert_eq!(u.requires_dir, [UnitName::parse("y.service").unwrap()]);
+        assert_eq!(u.upholds_dir, [UnitName::parse("z.service").unwrap()]);
+        // Asked for by an alias, the unit has the same names, the requested one right after its id.
+        assert_eq!(
+            names(&l.load_str("zz-other.service").unwrap()),
+            ["gdm.service", "display-manager.service", "zz-other.service"]
+        );
+        assert_eq!(
+            l.aliases_of(&UnitName::parse("gdm.service").unwrap()),
+            [
+                UnitName::parse("display-manager.service").unwrap(),
+                UnitName::parse("zz-other.service").unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn an_alias_names_a_unit_found_anywhere_on_the_path() {
+        let (t, l) = setup();
+        // Relative, and dangling in its own directory: the target is looked up by name.
+        t.link("etc/alias1.service", "service1.service");
+        t.write("usr/service1.service", "[Unit]\nDescription=one\n");
+        let u = l.load_str("alias1.service").unwrap();
+        assert_eq!(u.state, LoadState::Loaded);
+        assert_eq!(names(&u), ["service1.service", "alias1.service"]);
+        assert_eq!(u.value("Unit", "Description"), Some("one"));
+
+        // A link to a file the path hides still loads the unit by name, so the visible file wins.
+        let vendor = t.write("usr/service2.service", "[Unit]\nDescription=vendor\n");
+        t.write("etc/service2.service", "[Unit]\nDescription=admin\n");
+        t.link("run/alias2.service", &vendor);
+        let u = l.load_str("alias2.service").unwrap();
+        assert_eq!(u.id.to_string(), "service2.service");
+        assert_eq!(u.value("Unit", "Description"), Some("admin"));
+    }
+
+    #[test]
+    fn chains_and_loops_of_aliases() {
+        let (t, l) = setup();
+        t.write("usr/c.service", "[Unit]\n");
+        t.link("etc/b.service", "../usr/c.service");
+        t.link("run/a.service", "b.service");
+        let u = l.load_str("a.service").unwrap();
+        assert_eq!(u.id.to_string(), "c.service");
+        assert_eq!(
+            names(&l.load_str("c.service").unwrap()),
+            ["c.service", "a.service", "b.service"]
+        );
+
+        t.link("usr/loop1.service", "loop2.service");
+        t.link("usr/loop2.service", "loop1.service");
+        let u = l.load_str("loop1.service").unwrap();
+        assert_eq!(
+            u.state,
+            LoadState::Error("loop2.service: too many levels of aliases".into())
+        );
+        assert_eq!(u.state.as_str(), "error");
+    }
+
+    #[test]
+    fn a_template_alias_applies_to_every_instance() {
+        let (t, l) = setup();
+        t.write("usr/bar@.service", "[Service]\nExecStart=/bar %i\n");
+        t.link("usr/foo@.service", "bar@.service");
+        t.write("etc/foo@.service.d/t.conf", "[Service]\nEnvironment=T=1\n");
+        t.write("etc/foo@x.service.d/i.conf", "[Service]\nEnvironment=I=1\n");
+        t.write("usr/foo@.service.wants/helper@.service", "");
+        let u = l.load_str("bar@x.service").unwrap();
+        assert_eq!(names(&u), ["bar@x.service", "foo@x.service"]);
+        assert_eq!(u.words("Service", "Environment"), ["I=1", "T=1"]);
+        assert_eq!(u.wants_dir, [UnitName::parse("helper@x.service").unwrap()]);
+        assert_eq!(
+            l.load_str("foo@y.service").unwrap().id.to_string(),
+            "bar@y.service"
+        );
+    }
+
+    #[test]
+    fn what_is_not_an_alias() {
+        let (t, l) = setup();
+        let outside = t.write("elsewhere/some-file", "[Unit]\nDescription=linked\n");
+        // Out of the search path: a linked unit file, which keeps its own name.
+        t.link("etc/link1.service", &outside);
+        let u = l.load_str("link1.service").unwrap();
+        assert_eq!(names(&u), ["link1.service"]);
+        assert_eq!(u.value("Unit", "Description"), Some("linked"));
+        // Even when the file out there has a unit name of its own.
+        let named = t.write("elsewhere/other.service", "[Unit]\nDescription=named\n");
+        t.link("etc/link2.service", &named);
+        let u = l.load_str("link2.service").unwrap();
+        assert_eq!(names(&u), ["link2.service"]);
+        assert_eq!(u.value("Unit", "Description"), Some("named"));
+
+        // A file in a higher-priority directory hides a link of the same name further down.
+        t.write("usr/real.service", "[Unit]\n");
+        t.write("etc/hidden.service", "[Unit]\n");
+        t.link("usr/hidden.service", "real.service");
+        // A plain name can't alias a template.
+        t.write("usr/tmpl@.service", "[Unit]\n");
+        t.link("usr/plain.service", "tmpl@.service");
+        // Nor can a template alias a plain name.
+        t.link("usr/tmpl2@.service", "real.service");
+        assert_eq!(
+            names(&l.load_str("real.service").unwrap()),
+            ["real.service"]
+        );
+        assert_eq!(
+            names(&l.load_str("tmpl@a.service").unwrap()),
+            ["tmpl@a.service"]
+        );
+        assert_eq!(
+            l.load_str("hidden.service").unwrap().id.to_string(),
+            "hidden.service"
+        );
+
+        // A relative link to /dev/null masks.
+        t.link("etc/masked.service", "../../../../../../../../dev/null");
+        t.write("usr/masked.service", "[Unit]\n");
+        assert_eq!(
+            l.load_str("masked.service").unwrap().state,
+            LoadState::Masked
+        );
+    }
+
+    #[test]
+    fn normalize_resolves_dots_lexically() {
+        assert_eq!(normalize(Path::new("/a/b/../c/./d")), Path::new("/a/c/d"));
+        assert_eq!(normalize(Path::new("/../x")), Path::new("/x"));
     }
 }
