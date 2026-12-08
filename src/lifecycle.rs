@@ -217,6 +217,10 @@ pub struct Service {
     stop_requested: bool,
     /// The start got as far as running (`ExecStop=` runs only then).
     started: bool,
+    /// A start job arrived while the service was stopping on its own: it starts once stopped.
+    start_queued: bool,
+    /// How often a start began, automatic restarts included.
+    activations: u32,
     status: Option<String>,
     restarts: u32,
     actions: Vec<Action>,
@@ -240,6 +244,8 @@ impl Service {
             main_exit: None,
             stop_requested: false,
             started: false,
+            start_queued: false,
+            activations: 0,
             status: None,
             restarts: 0,
             actions: Vec::new(),
@@ -294,9 +300,18 @@ impl Service {
         self.restarts
     }
 
-    /// Starts the service, as a start job. A service already up finishes the job at once; one in
-    /// the middle of starting carries on. The manager runs one job per unit at a time, so a start
-    /// while stopping is not expected and does nothing.
+    /// How often a start began, by a start job or an automatic restart: a new activation, which
+    /// gets a new `$INVOCATION_ID`, each time it changes.
+    #[must_use]
+    pub fn activations(&self) -> u32 {
+        self.activations
+    }
+
+    /// Starts the service, as a start job. A service already up finishes the job at once. One in
+    /// the middle of starting carries on, and the job ends with that start (an automatic restart
+    /// runs with no job). One stopping on its own, with no job, finishes stopping and then starts,
+    /// as systemd's start job waits for the stop. The manager runs one job per unit at a time, so
+    /// a start while a stop job runs is not expected and does nothing.
     pub fn start(&mut self, now: Instant) -> Vec<Action> {
         match self.state {
             SubState::Dead | SubState::Failed | SubState::AutoRestart => {
@@ -306,17 +321,34 @@ impl Service {
             SubState::Running | SubState::Exited => {
                 self.actions.push(Action::JobFinished(JobResult::Done));
             }
-            _ => {}
+            SubState::Condition | SubState::StartPre | SubState::Start | SubState::StartPost => {
+                if self.job.is_none() {
+                    self.job = Some(Job::Start);
+                }
+            }
+            SubState::Stop
+            | SubState::StopSigterm
+            | SubState::StopSigkill
+            | SubState::StopPost
+            | SubState::FinalSigterm
+            | SubState::FinalSigkill => {
+                if self.job.is_none() {
+                    self.job = Some(Job::Start);
+                    self.start_queued = true;
+                }
+            }
         }
         self.take()
     }
 
-    /// Stops the service, as a stop job, cancelling a start job in progress.
+    /// Stops the service, as a stop job, cancelling a start job in progress (or one waiting for
+    /// the service to stop on its own).
     pub fn stop(&mut self, now: Instant) -> Vec<Action> {
         if self.job == Some(Job::Start) {
             self.actions.push(Action::JobFinished(JobResult::Canceled));
         }
         self.job = Some(Job::Stop);
+        self.start_queued = false;
         self.stop_requested = true;
         match self.state {
             SubState::Dead | SubState::Failed => self.finish_job(JobResult::Done),
@@ -550,6 +582,7 @@ impl Service {
     }
 
     fn begin(&mut self, now: Instant) {
+        self.activations += 1;
         self.result = ServiceResult::Success;
         self.main_exit = None;
         self.stop_requested = false;
@@ -872,6 +905,12 @@ impl Service {
     fn enter_dead(&mut self, now: Instant) {
         self.main_pid = None;
         self.control_pid = None;
+        // A start job waited for this stop: it starts now, rather than the service restarting
+        // on its own or staying down.
+        if std::mem::take(&mut self.start_queued) {
+            self.begin(now);
+            return;
+        }
         let failed = self.result != ServiceResult::Success;
         let restart = self.should_restart();
         self.set_deadline(restart.then(|| now + self.config.restart_sec));
@@ -1435,6 +1474,91 @@ mod tests {
         assert_eq!(t.state(), "auto-restart");
         assert_eq!(t.start(), ["timer 90", "spawn main /bin/main (fork)"]);
         assert_eq!(t.service.restarts(), 0);
+    }
+
+    #[test]
+    fn a_start_while_it_stops_on_its_own_waits_for_the_stop() {
+        let mut t = service("ExecStart=/bin/main\nExecStopPost=/bin/clean\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        // The main process fails: the service stops on its own, with no job.
+        t.exit(100, 1);
+        assert_eq!(t.gone(), ["spawn control /bin/clean"]);
+        assert_eq!(t.state(), "stop-post");
+        // A start now waits for the stop to end, then starts over.
+        assert_eq!(t.start(), [] as [String; 0]);
+        t.spawned(Role::Control, 101);
+        t.at(1.0);
+        assert_eq!(t.exit(101, 0), ["kill All 15", "kill All 18", "timer 91"]);
+        assert_eq!(t.state(), "final-sigterm");
+        // The start's timeout runs from now, as the final signal's did.
+        assert_eq!(t.gone(), ["spawn main /bin/main (fork)"]);
+        assert_eq!(t.state(), "start");
+        assert_eq!(t.service.result(), ServiceResult::Success);
+        assert_eq!(t.spawned(Role::Main, 102), ["timer off", "job Done"]);
+        assert_eq!(t.state(), "running");
+
+        // A stop in the meantime takes the start's place: it doesn't start again.
+        let mut t = service("ExecStart=/bin/main\nExecStopPost=/bin/clean\nRestart=always\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.exit(100, 1);
+        t.gone();
+        t.start();
+        assert_eq!(t.stop(), ["job Canceled"]);
+        t.spawned(Role::Control, 101);
+        t.exit(101, 0);
+        assert_eq!(t.gone(), ["timer off", "job Done"]);
+        assert_eq!(t.state(), "failed");
+
+        // One that would restart on its own starts now instead, and isn't counted as a restart.
+        let mut t = service("ExecStart=/bin/main\nExecStopPost=/bin/clean\nRestart=always\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.exit(100, 0);
+        t.gone();
+        t.start();
+        t.spawned(Role::Control, 101);
+        t.exit(101, 0);
+        t.gone();
+        assert_eq!(t.state(), "start");
+        assert_eq!(t.spawned(Role::Main, 102), ["timer off", "job Done"]);
+        assert_eq!(t.service.restarts(), 0);
+    }
+
+    #[test]
+    fn a_start_during_an_automatic_restart_joins_it() {
+        let mut t = service("ExecStartPre=/bin/pre\nExecStart=/bin/main\nRestart=always\n");
+        t.start();
+        t.spawned(Role::Control, 99);
+        t.exit(99, 0);
+        t.spawned(Role::Main, 100);
+        t.exit(100, 0);
+        t.gone();
+        assert_eq!(t.state(), "auto-restart");
+        t.timer(0.1);
+        assert_eq!(t.state(), "start-pre");
+        // The restart runs with no job; a start job joins it and ends when it is up.
+        assert_eq!(t.start(), [] as [String; 0]);
+        t.spawned(Role::Control, 101);
+        assert_eq!(t.exit(101, 0), ["spawn main /bin/main (fork)"]);
+        assert_eq!(t.spawned(Role::Main, 102), ["timer off", "job Done"]);
+        assert_eq!(t.state(), "running");
+
+        // Or ends failed, if the restart fails.
+        let mut t = service("ExecStartPre=/bin/pre\nExecStart=/bin/main\nRestart=always\n");
+        t.start();
+        t.spawned(Role::Control, 99);
+        t.exit(99, 0);
+        t.spawned(Role::Main, 100);
+        t.exit(100, 0);
+        t.gone();
+        t.timer(0.1);
+        t.start();
+        t.spawned(Role::Control, 101);
+        t.exit(101, 1);
+        assert_eq!(t.gone(), ["timer 0.2", "job Failed"]);
+        assert_eq!(t.state(), "auto-restart");
     }
 
     #[test]

@@ -22,12 +22,15 @@
 //! - [`time`]: time spans (`5s`, `1min 30s`, `infinity`).
 //! - [`job`]: the jobs a start or stop request becomes, and their order.
 //! - [`exec`]: what one `Exec*=` command runs as, and starting it.
+//! - [`executor`]: runs the planned jobs by unit type, driving each service's lifecycle.
+//! - [`runner`]: the executor connected to real processes, the notify socket and timers.
 //! - [`track`]: which processes belong to which unit, without cgroups, and signalling them.
 //! - [`options`]: which settings the stand-in honours, and a notice for every one it doesn't.
 //! - [`tmpfiles`]: which `tmpfiles.d(5)` files apply, merged for the image's own `systemd-tmpfiles`.
 
 pub mod condition;
 pub mod exec;
+pub mod executor;
 pub mod graph;
 pub mod job;
 pub mod lifecycle;
@@ -36,6 +39,7 @@ pub mod name;
 pub mod notify;
 pub mod options;
 pub mod paths;
+pub mod runner;
 pub mod service;
 pub mod specifier;
 pub mod syntax;

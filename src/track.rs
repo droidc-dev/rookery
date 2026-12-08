@@ -198,6 +198,45 @@ impl Tracker {
             .insert(invocation_id.to_string(), unit.clone());
     }
 
+    /// Tracks `pid`, found for `unit` some other way (a `PIDFile=`), if it is the unit's own:
+    /// tracked for it already, or carrying one of its invocation ids in its environment. Only then
+    /// is it the manager's child to reap, if it is one. Returns whether `pid` is now one of the
+    /// unit's processes; a pid that is gone, another unit's, or no unit's is left alone.
+    pub fn adopt(&mut self, unit: &UnitName, pid: u32) -> bool {
+        if let Some(t) = self.procs.get(&pid) {
+            return &t.unit == unit && self.is_process(pid);
+        }
+        let Some(stat) = self.stat(pid).filter(|s| s.live) else {
+            return false;
+        };
+        let ours =
+            invocation_id(&self.proc, pid).and_then(|id| self.invocations.get(&id)) == Some(unit);
+        // Still the process whose environment was read.
+        let same = self
+            .stat(pid)
+            .is_some_and(|s| s.live && s.start_time == stat.start_time);
+        if !(ours && same) {
+            return false;
+        }
+        self.insert(unit, pid, stat.ppid == self.manager, Some(stat.start_time));
+        true
+    }
+
+    /// The unit `pid` belongs to: a tracked process's, if the pid is still that process, or that
+    /// of the `$INVOCATION_ID` in its environment, which tracks it from now on. For a notification
+    /// from a process forked since the last poll.
+    pub fn claim(&mut self, pid: u32) -> Option<UnitName> {
+        if let Some(t) = self.procs.get(&pid) {
+            // A pid reused since the last poll: the stale entry is pruned at the next one, and the
+            // new process isn't taken for the old one's unit.
+            return self.is_process(pid).then(|| t.unit.clone());
+        }
+        let unit =
+            invocation_id(&self.proc, pid).and_then(|id| self.invocations.get(&id).cloned())?;
+        self.adopt(&unit, pid);
+        Some(unit)
+    }
+
     /// Stops tracking `unit`: its processes are left alone and its orphans no longer claimed.
     pub fn forget(&mut self, unit: &UnitName) {
         self.procs.retain(|_, t| &t.unit != unit);
@@ -219,6 +258,12 @@ impl Tracker {
             .filter(|(_, t)| &t.unit == unit)
             .map(|(pid, _)| *pid)
             .collect()
+    }
+
+    /// Whether no process at all is tracked.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.procs.is_empty()
     }
 
     /// Whether `unit` has no tracked processes.
@@ -729,6 +774,58 @@ mod tests {
         assert_eq!(t.poll(), []);
         assert_eq!(t.pids(&n("b.service")), [] as [u32; 0]);
         assert_eq!(t.pids(&n("a.service")), [1001]);
+    }
+
+    #[test]
+    fn only_a_units_own_processes_are_adopted() {
+        let p = Proc::new(true);
+        p.add(1, 0, "S", 1, "");
+        // The manager's child, but not the unit's: a PID file naming it must not get it signalled
+        // or reaped as the unit's.
+        p.add(1001, 1, "S", 10, "");
+        p.add(1002, 77, "S", 11, "INVOCATION_ID=aaa");
+        p.add(1003, 77, "Z", 12, "INVOCATION_ID=aaa");
+        p.add(1004, 77, "S", 13, "INVOCATION_ID=zzz");
+        p.add(1005, 1, "S", 14, "INVOCATION_ID=aaa");
+        p.add(1006, 1, "S", 15, "INVOCATION_ID=bbb");
+        p.set_children(1, &[1001, 1005, 1006]);
+        let mut t = Tracker::with_proc(p.root(), 1);
+        t.remember_invocation(&n("a.service"), "aaa");
+        t.remember_invocation(&n("b.service"), "bbb");
+        assert!(!t.adopt(&n("a.service"), 1001));
+        assert!(!t.procs.contains_key(&1001));
+        // Carrying the unit's invocation id: the unit's, and the manager's child to reap if it is
+        // one.
+        assert!(t.adopt(&n("a.service"), 1005));
+        assert!(t.procs[&1005].child);
+        assert!(t.adopt(&n("a.service"), 1002));
+        assert!(!t.procs[&1002].child);
+        // Another unit's, by id or because it is tracked for it already; or gone.
+        assert!(!t.adopt(&n("a.service"), 1006));
+        assert!(!t.adopt(&n("a.service"), 1004));
+        assert!(!t.adopt(&n("b.service"), 1005));
+        assert!(!t.adopt(&n("a.service"), 1003));
+        assert!(!t.adopt(&n("a.service"), 9999));
+        assert_eq!(t.unit_of(1005), Some(&n("a.service")));
+        assert_eq!(t.pids(&n("a.service")), [1002, 1005]);
+        // Already tracked for the unit.
+        assert!(t.adopt(&n("a.service"), 1005));
+
+        // Notifications: a tracked process's unit, or a new one's by its invocation id.
+        assert_eq!(t.claim(1005), Some(n("a.service")));
+        assert_eq!(t.claim(1006), Some(n("b.service")));
+        assert_eq!(t.pids(&n("b.service")), [1006]);
+        // Gone already: attributed by its environment, but not tracked. And someone else's.
+        assert_eq!(t.claim(1003), Some(n("a.service")));
+        assert_eq!(t.pids(&n("a.service")), [1002, 1005]);
+        assert_eq!(t.claim(1004), None);
+        assert_eq!(t.claim(1001), None);
+        assert_eq!(t.claim(9999), None);
+        // A tracked pid reused by another process since the last poll isn't the unit's, for a
+        // notification or a PID file.
+        p.add(1002, 77, "S", 99, "");
+        assert_eq!(t.claim(1002), None);
+        assert!(!t.adopt(&n("a.service"), 1002));
     }
 
     #[test]

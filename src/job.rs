@@ -33,8 +33,8 @@
 //!
 //! Not here yet: restart and reload jobs, and the `lenient`, `replace-irreversibly`, `flush`,
 //! `triggering` and `restart-dependencies` modes, which [`JobMode::parse`] refuses rather than
-//! treating as `replace`. The planner is type-agnostic: whether the stand-in can run a unit of a
-//! given type is the executor's question.
+//! treating as `replace`. The planner is type-agnostic: what a job does on a unit of each type is
+//! [`crate::executor`]'s question.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;

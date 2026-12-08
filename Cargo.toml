@@ -8,5 +8,6 @@ publish = false
 
 [dependencies]
 # The notify socket: credentials and descriptors passed with datagrams (std has neither); the
-# spawner and process tracking: setsid, NoNewPrivileges, the subreaper, waitpid, signals and pidfds.
-rustix = { version = "1", features = ["net", "process", "thread"] }
+# spawner and process tracking: setsid, NoNewPrivileges, the subreaper, waitpid, signals and pidfds;
+# the runner's poll.
+rustix = { version = "1", features = ["event", "net", "process", "thread"] }
