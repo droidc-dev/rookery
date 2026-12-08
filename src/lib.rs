@@ -21,10 +21,13 @@
 //! - [`notify`]: the `sd_notify` socket and its messages.
 //! - [`time`]: time spans (`5s`, `1min 30s`, `infinity`).
 //! - [`job`]: the jobs a start or stop request becomes, and their order.
+//! - [`exec`]: what one `Exec*=` command runs as, and starting it.
+//! - [`track`]: which processes belong to which unit, without cgroups, and signalling them.
 //! - [`options`]: which settings the stand-in honours, and a notice for every one it doesn't.
 //! - [`tmpfiles`]: which `tmpfiles.d(5)` files apply, merged for the image's own `systemd-tmpfiles`.
 
 pub mod condition;
+pub mod exec;
 pub mod graph;
 pub mod job;
 pub mod lifecycle;
@@ -38,6 +41,7 @@ pub mod specifier;
 pub mod syntax;
 pub mod time;
 pub mod tmpfiles;
+pub mod track;
 
 pub use loader::{LoadState, LoadedUnit, Loader};
 pub use name::{UnitName, UnitType};

@@ -223,7 +223,7 @@ impl ExecCommand {
     }
 }
 
-fn is_env_name(s: &str) -> bool {
+pub(crate) fn is_env_name(s: &str) -> bool {
     let mut chars = s.chars();
     chars
         .next()
@@ -444,6 +444,19 @@ const SIGNALS: &[(&str, i32)] = &[
     ("SYS", 31),
 ];
 const SIGRTMIN: i32 = 34;
+
+/// A signal's name without `SIG` (`TERM`, `RTMIN+3`), as `$EXIT_STATUS` gives it; the number
+/// itself for one without a name.
+#[must_use]
+pub fn signal_name(signal: i32) -> String {
+    if let Some((name, _)) = SIGNALS.iter().find(|(_, n)| *n == signal) {
+        return (*name).to_string();
+    }
+    if (SIGRTMIN..=SIGRTMAX).contains(&signal) {
+        return format!("RTMIN+{}", signal - SIGRTMIN);
+    }
+    signal.to_string()
+}
 const SIGRTMAX: i32 = 64;
 
 /// A signal by name (`SIGTERM`, `TERM`, `RTMIN+3`) or number.
@@ -1282,6 +1295,10 @@ mod tests {
 
     #[test]
     fn signals() {
+        assert_eq!(signal_name(15), "TERM");
+        assert_eq!(signal_name(6), "ABRT");
+        assert_eq!(signal_name(37), "RTMIN+3");
+        assert_eq!(signal_name(99), "99");
         assert_eq!(parse_signal("SIGTERM"), Some(15));
         assert_eq!(parse_signal("TERM"), Some(15));
         assert_eq!(parse_signal("9"), Some(9));

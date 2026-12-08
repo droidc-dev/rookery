@@ -7,5 +7,6 @@ license.workspace = true
 publish = false
 
 [dependencies]
-# The notify socket: credentials and descriptors passed with datagrams (std has neither).
-rustix = { version = "1", features = ["net"] }
+# The notify socket: credentials and descriptors passed with datagrams (std has neither); the
+# spawner and process tracking: setsid, NoNewPrivileges, the subreaper, waitpid, signals and pidfds.
+rustix = { version = "1", features = ["net", "process", "thread"] }
