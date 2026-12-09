@@ -14,7 +14,7 @@ use rookery::service::{can_reload, KillMode, NotifyAccess, Restart, ServiceConfi
 use rookery::specifier::SpecContext;
 use rookery::{time, Loader, Scope, SearchPath, UnitType};
 
-const PROPERTIES: &str = "Type,Restart,RemainAfterExit,NotifyAccess,KillMode,KillSignal,TimeoutStartUSec,RestartUSec,NeedDaemonReload,LoadState,CanReload";
+const PROPERTIES: &str = "Type,Restart,RemainAfterExit,NotifyAccess,KillMode,KillSignal,TimeoutStartUSec,RestartUSec,NeedDaemonReload,LoadState,CanReload,StartLimitBurst,StartLimitIntervalUSec,RuntimeMaxUSec";
 
 #[test]
 fn service_settings_match_the_running_systemd() {
@@ -74,6 +74,25 @@ fn service_settings_match_the_running_systemd() {
             check("KillMode", kill_mode_name(c.kill_mode).into());
             check("KillSignal", c.kill_signal.to_string());
             check("CanReload", if *reloadable { "yes" } else { "no" }.into());
+            check("StartLimitBurst", c.start_limit.burst.to_string());
+            let interval = props
+                .get("StartLimitIntervalUSec")
+                .and_then(|v| time::parse(v).ok());
+            if interval != Some(c.start_limit.interval) {
+                mismatches.push(format!(
+                    "{name}: StartLimitInterval is {:?}, systemd says {interval:?}",
+                    c.start_limit.interval
+                ));
+            }
+            let runtime_max = props
+                .get("RuntimeMaxUSec")
+                .and_then(|v| time::parse(v).ok());
+            if runtime_max != Some(c.runtime_max) {
+                mismatches.push(format!(
+                    "{name}: RuntimeMax is {:?}, systemd says {runtime_max:?}",
+                    c.runtime_max
+                ));
+            }
             if *explicit_timeout {
                 let theirs = props
                     .get("TimeoutStartUSec")

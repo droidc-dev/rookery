@@ -11,13 +11,17 @@
 //! `Result`). [`Service::reload`] runs `ExecReload=` (and for `Type=notify-reload` sends
 //! `ReloadSignal=` and waits for `READY=1`) under `TimeoutStartSec=`; a reload that fails or runs
 //! late fails the job and the service runs on. [`Service::restart`] stops with
-//! `RestartKillSignal=` and starts again without passing through inactive. Not here yet: the
-//! watchdog, `RuntimeMaxSec=`, `ExitType=cgroup`, start rate limits, and acting on `STOPPING=1`,
+//! `RestartKillSignal=` and starts again without passing through inactive. Every start, automatic
+//! restarts included, counts against `StartLimitBurst=`; past it the service fails with
+//! `start-limit-hit` ([`Service::reset_failed`] forgets the count). `RuntimeMaxSec=` stops a
+//! service that has run too long, with `timeout`. Not here yet: the watchdog, `ExitType=cgroup`,
+//! `RuntimeRandomizedExtraSec=`, and acting on `STOPPING=1`,
 //! which is accepted and otherwise ignored.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use crate::limits::StartCounter;
 use crate::notify::Notification;
 use crate::service::{ExecCommand, ExitCause, KillMode, NotifyAccess, ServiceConfig, ServiceType};
 
@@ -138,6 +142,8 @@ pub enum ServiceResult {
     Protocol,
     /// A command couldn't be started.
     Resources,
+    /// It was started more often than `StartLimitBurst=` allows.
+    StartLimitHit,
 }
 
 impl ServiceResult {
@@ -150,6 +156,7 @@ impl ServiceResult {
             ServiceResult::Timeout => "timeout",
             ServiceResult::Protocol => "protocol",
             ServiceResult::Resources => "resources",
+            ServiceResult::StartLimitHit => "start-limit-hit",
         }
     }
 }
@@ -261,6 +268,12 @@ pub struct Service {
     reload_from_exited: bool,
     /// How often a start began, automatic restarts included.
     activations: u32,
+    /// The starts counted against `StartLimitBurst=`.
+    start_counter: StartCounter,
+    /// How often a start was refused by `StartLimitBurst=`.
+    start_limit_hits: u32,
+    /// When the service last went from starting to running, for `RuntimeMaxSec=`.
+    running_since: Option<Instant>,
     status: Option<String>,
     restarts: u32,
     actions: Vec<Action>,
@@ -289,6 +302,9 @@ impl Service {
             reload_notified: ReloadNotified::None,
             reload_from_exited: false,
             activations: 0,
+            start_counter: StartCounter::default(),
+            start_limit_hits: 0,
+            running_since: None,
             status: None,
             restarts: 0,
             actions: Vec::new(),
@@ -484,6 +500,23 @@ impl Service {
     /// Lets go of the current job without changing what the service is doing, for a job that timed
     /// out (`JobTimeoutSec=`): no [`Action::JobFinished`] follows for it, and a start that waited
     /// for the service to stop no longer happens.
+    /// How often a start was refused because it came too soon after the last `StartLimitBurst=`
+    /// starts: the manager logs each.
+    #[must_use]
+    pub fn start_limit_hits(&self) -> u32 {
+        self.start_limit_hits
+    }
+
+    /// `systemctl reset-failed`: forgets the starts counted against `StartLimitBurst=` and the
+    /// service's result, and a failed service becomes inactive.
+    pub fn reset_failed(&mut self) {
+        self.start_counter.reset();
+        self.result = ServiceResult::Success;
+        if self.state == SubState::Failed {
+            self.state = SubState::Dead;
+        }
+    }
+
     pub fn abandon_job(&mut self) {
         self.job = None;
         self.start_queued = false;
@@ -686,6 +719,11 @@ impl Service {
                 self.fail(ServiceResult::Timeout);
                 self.enter_dead(now);
             }
+            // `RuntimeMaxSec=` passed: the service stops as after a timeout (`ExecStop=` first).
+            SubState::Running => {
+                self.fail(ServiceResult::Timeout);
+                self.enter_stop(now);
+            }
             SubState::AutoRestart => {
                 self.restarts += 1;
                 self.begin(now);
@@ -727,8 +765,22 @@ impl Service {
         }
     }
 
+    /// Starts an activation, from a start job, a restart or an automatic restart, unless
+    /// `StartLimitBurst=` starts have begun within `StartLimitIntervalSec=`: then the service fails
+    /// with `start-limit-hit`, and doesn't restart on its own. (The executor has checked
+    /// `Condition*=` by now, so a start they rule out isn't counted, as in systemd.)
     fn begin(&mut self, now: Instant) {
+        if !self.start_counter.allow(self.config.start_limit, now) {
+            self.start_limit_hits += 1;
+            self.result = ServiceResult::StartLimitHit;
+            self.state = SubState::Failed;
+            self.restarting = false;
+            self.set_deadline(None);
+            self.finish_job(JobResult::Failed);
+            return;
+        }
         self.activations += 1;
+        self.running_since = None;
         self.result = ServiceResult::Success;
         self.main_exit = None;
         self.stop_requested = false;
@@ -853,7 +905,7 @@ impl Service {
         } else {
             SubState::Running
         };
-        self.set_deadline(None);
+        self.arm_runtime_max();
         if self.job == Some(Job::Reload) {
             self.finish_job(result);
         }
@@ -994,11 +1046,30 @@ impl Service {
             self.enter_stop(now);
         } else if alive {
             self.state = SubState::Running;
+            self.running_since = Some(now);
+            self.arm_runtime_max();
         } else if self.config.remain_after_exit {
             self.state = SubState::Exited;
         } else {
             self.enter_stop(now);
         }
+    }
+
+    /// `RuntimeMaxSec=`, while running: from when the service started running, so a reload
+    /// doesn't put it off. `Type=oneshot` has none (`systemd.service(5)`). `EXTEND_TIMEOUT_USEC=`
+    /// extends it like the other timeouts.
+    fn arm_runtime_max(&mut self) {
+        let deadline = match (self.config.runtime_max, self.running_since) {
+            (Some(max), Some(since))
+                if self.state == SubState::Running
+                    && self.config.service_type != ServiceType::Oneshot =>
+            {
+                since.checked_add(max)
+            }
+            _ => None,
+        };
+        self.configured_deadline = deadline;
+        self.set_deadline(deadline);
     }
 
     fn enter_stop(&mut self, now: Instant) {
@@ -1156,6 +1227,7 @@ impl Service {
             ServiceResult::ExitCode | ServiceResult::Protocol | ServiceResult::Resources => {
                 ExitCause::Code { clean: false }
             }
+            ServiceResult::StartLimitHit => return false,
         };
         self.config.should_restart(cause, code, signal)
     }
@@ -2219,5 +2291,135 @@ mod tests {
         t.killed(100, 15);
         assert_eq!(t.gone(), ["timer off"]);
         assert_eq!(t.state(), "dead");
+    }
+
+    #[test]
+    fn automatic_restarts_count_against_the_start_limit() {
+        let settings =
+            "ExecStart=/bin/main\nRestart=always\nStartLimitBurst=3\nStartLimitIntervalSec=10\n";
+        let mut t = service(settings);
+        t.start();
+        let mut pid = 100;
+        for restart in 1..=2 {
+            t.spawned(Role::Main, pid);
+            t.exit(pid, 1);
+            t.gone();
+            assert_eq!(t.state(), "auto-restart");
+            t.timer(f64::from(restart) / 10.0);
+            assert_eq!(t.state(), "start");
+            pid += 1;
+        }
+        t.spawned(Role::Main, pid);
+        t.exit(pid, 1);
+        t.gone();
+        // The fourth start within 10s: failed, and no more restarts.
+        assert_eq!(t.timer(0.3), [] as [String; 0]);
+        assert_eq!(t.state(), "failed");
+        assert_eq!(t.service.result(), ServiceResult::StartLimitHit);
+        assert_eq!(t.service.result().as_str(), "start-limit-hit");
+        assert_eq!(t.service.activations(), 3);
+        assert_eq!(t.service.start_limit_hits(), 1);
+        // A start job fails too, without starting anything.
+        t.at(1.0);
+        assert_eq!(t.start(), ["job Failed"]);
+        assert_eq!(t.service.activations(), 3);
+        // reset-failed forgets the count.
+        t.service.reset_failed();
+        assert_eq!(t.state(), "dead");
+        assert_eq!(t.service.result(), ServiceResult::Success);
+        assert_eq!(t.start(), ["timer 91", "spawn main /bin/main (fork)"]);
+
+        // Without a reset, the next start after the interval may go ahead.
+        let mut t = service(settings);
+        for _ in 0..3 {
+            t.start();
+            t.spawned(Role::Main, 100);
+            t.stop();
+            t.killed(100, 15);
+            t.gone();
+        }
+        assert_eq!(t.start(), ["job Failed"]);
+        t.at(10.0);
+        assert_eq!(t.start(), ["job Failed"]);
+        t.at(10.5);
+        assert_eq!(t.start(), ["timer 100.5", "spawn main /bin/main (fork)"]);
+    }
+
+    #[test]
+    fn a_restart_counts_against_the_start_limit() {
+        let mut t = service("ExecStart=/bin/main\nStartLimitBurst=1\n");
+        t.up(100);
+        assert_eq!(t.restart(), ["kill All 15", "kill All 18", "timer 90"]);
+        t.killed(100, 15);
+        assert_eq!(t.gone(), ["timer off", "job Failed"]);
+        assert_eq!(t.state(), "failed");
+        assert_eq!(t.service.result(), ServiceResult::StartLimitHit);
+        // The default allows 5 starts in 10s.
+        let mut t = service("ExecStart=/bin/main\n");
+        for _ in 0..5 {
+            t.start();
+            t.spawned(Role::Main, 100);
+            t.stop();
+            t.killed(100, 15);
+            t.gone();
+        }
+        assert_eq!(t.start(), ["job Failed"]);
+        // And 0 turns the limit off.
+        let mut t = service("ExecStart=/bin/main\nStartLimitIntervalSec=0\n");
+        for _ in 0..20 {
+            t.start();
+            t.spawned(Role::Main, 100);
+            t.stop();
+            t.killed(100, 15);
+            t.gone();
+        }
+        assert_eq!(t.state(), "dead");
+    }
+
+    #[test]
+    fn runtime_max_stops_a_service_that_runs_too_long() {
+        let mut t = service("ExecStart=/bin/main\nExecStop=/bin/stop\nExecReload=/bin/reload\nRuntimeMaxSec=30\nTimeoutStartSec=10\nNotifyAccess=main\nRestart=on-failure\n");
+        t.start();
+        // From when it runs.
+        t.at(2.0);
+        assert_eq!(
+            t.spawned(Role::Main, 100),
+            ["timer off", "job Done", "timer 32"]
+        );
+        // A reload has its own timeout, and doesn't put the limit off.
+        t.at(5.0);
+        assert_eq!(t.reload(), ["timer 15", "spawn control /bin/reload"]);
+        t.spawned(Role::Control, 101);
+        assert_eq!(t.exit(101, 0), ["timer 32", "job Done"]);
+        // EXTEND_TIMEOUT_USEC= extends it from now.
+        t.at(20.0);
+        assert_eq!(t.notify(100, "EXTEND_TIMEOUT_USEC=40000000"), ["timer 60"]);
+        assert_eq!(t.timer(32.0), [] as [String; 0]);
+        let stopping = t.timer(60.0);
+        assert!(
+            stopping.contains(&"spawn control /bin/stop".to_string()),
+            "{stopping:?}"
+        );
+        assert_eq!(t.state(), "stop");
+        assert_eq!(t.service.result(), ServiceResult::Timeout);
+        // A timeout is a failure: `Restart=on-failure` restarts it.
+        t.spawned(Role::Control, 102);
+        t.exit(102, 0);
+        t.killed(100, 15);
+        t.gone();
+        assert_eq!(t.state(), "auto-restart");
+
+        // Type=oneshot has none.
+        let mut t =
+            service("Type=oneshot\nRemainAfterExit=yes\nExecStart=/bin/setup\nRuntimeMaxSec=1\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        assert_eq!(t.exit(100, 0), ["job Done"]);
+        assert_eq!(t.state(), "exited");
+        assert_eq!(t.timer(5.0), [] as [String; 0]);
+        // Without it, a running service has no timer.
+        let mut t = service("ExecStart=/bin/main\n");
+        t.start();
+        assert_eq!(t.spawned(Role::Main, 100), ["timer off", "job Done"]);
     }
 }

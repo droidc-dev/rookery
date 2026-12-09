@@ -18,7 +18,7 @@
 //! - [`graph`]: the units a start reaches and their relationships, with default dependencies.
 //! - [`service`]: a service's `[Service]` and exec settings, typed, for the supervisor.
 //! - [`lifecycle`]: one service's states, from its settings, as a state machine without I/O.
-//! - [`limits`]: a unit's limits on its jobs (`JobTimeoutSec=`).
+//! - [`limits`]: a unit's limits on its jobs (`JobTimeoutSec=`) and starts (`StartLimitBurst=`).
 //! - [`notify`]: the `sd_notify` socket and its messages.
 //! - [`time`]: time spans (`5s`, `1min 30s`, `infinity`).
 //! - [`job`]: the jobs a start or stop request becomes, and their order.

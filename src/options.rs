@@ -66,11 +66,17 @@ const NO_ACTIONS: &str = "droidc doesn't reboot, power off or exit on a unit's b
 /// reason, if `value` does.
 fn unsupported_value(section: &str, key: &str, value: &str) -> Option<&'static str> {
     match (section, key) {
-        // `none` is the default and the only action honoured.
-        ("Unit", "JobTimeoutAction" | "StartLimitAction" | "FailureAction" | "SuccessAction")
-            if !value.is_empty() && value != "none" =>
+        // `none` is the default and the only action honoured. (`[Service]` is where some of
+        // these used to live, and systemd still reads them there.)
+        (
+            "Unit" | "Service",
+            "JobTimeoutAction" | "StartLimitAction" | "FailureAction" | "SuccessAction",
+        ) if !value.is_empty() && value != "none" => Some(NO_ACTIONS),
+        // Read, but not acted on yet; `0` (and for the watchdog, `infinity`) asks for nothing.
+        ("Service", "WatchdogSec" | "RuntimeRandomizedExtraSec")
+            if !matches!(value, "" | "0" | "infinity") =>
         {
-            Some(NO_ACTIONS)
+            Some(PLANNED)
         }
         _ => None,
     }
@@ -115,6 +121,8 @@ const UNIT_KEYS: &[&str] = &[
     "JobTimeoutAction",
     "JobTimeoutRebootArgument",
     "StartLimitIntervalSec",
+    // The old name of `StartLimitIntervalSec=`.
+    "StartLimitInterval",
     "StartLimitBurst",
     "StartLimitAction",
     "RebootArgument",
@@ -131,6 +139,13 @@ const INSTALL_KEYS: &[&str] = &[
 ];
 
 const SERVICE_KEYS: &[&str] = &[
+    // `[Unit]` settings systemd still reads here, where they used to be.
+    "StartLimitIntervalSec",
+    "StartLimitInterval",
+    "StartLimitBurst",
+    "StartLimitAction",
+    "FailureAction",
+    "RebootArgument",
     "Type",
     "ExitType",
     "RemainAfterExit",
@@ -477,6 +492,37 @@ mod tests {
             vec![
                 "a.service: ignoring JobTimeoutAction=reboot-force (droidc doesn't reboot, power off or exit on a unit's behalf)",
                 "a.service: ignoring SuccessAction=exit (droidc doesn't reboot, power off or exit on a unit's behalf)",
+            ]
+        );
+    }
+
+    #[test]
+    fn start_limits_in_service_and_the_settings_not_acted_on_yet() {
+        let t = TempDir::new();
+        t.write(
+            "u/a.service",
+            "[Unit]\nStartLimitInterval=200\n[Service]\nExecStart=/x\nStartLimitBurst=3\nStartLimitAction=reboot\nRuntimeMaxSec=5\nRuntimeRandomizedExtraSec=0\nWatchdogSec=0\n",
+        );
+        t.write(
+            "u/b.service",
+            "[Service]\nExecStart=/x\nWatchdogSec=30\nRuntimeRandomizedExtraSec=1min\n",
+        );
+        let loader = Loader::new(SearchPath::from_dirs([t.path().join("u")]));
+        let lines = |name| -> Vec<String> {
+            notices(&loader.load_str(name).unwrap())
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(
+            lines("a.service"),
+            ["a.service: ignoring StartLimitAction=reboot (droidc doesn't reboot, power off or exit on a unit's behalf)"]
+        );
+        assert_eq!(
+            lines("b.service"),
+            [
+                "b.service: ignoring WatchdogSec=30 (not implemented yet)",
+                "b.service: ignoring RuntimeRandomizedExtraSec=1min (not implemented yet)",
             ]
         );
     }

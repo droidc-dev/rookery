@@ -163,6 +163,11 @@ impl Runner {
         std::mem::take(&mut self.log)
     }
 
+    /// `systemctl reset-failed` for `unit` ([`Executor::reset_failed`]).
+    pub fn reset_failed(&mut self, unit: &UnitName) {
+        self.executor.reset_failed(unit);
+    }
+
     /// `Type=dbus`: `unit` took its `BusName=`.
     pub fn bus_name_acquired(&mut self, unit: &UnitName) {
         let effects = self.executor.bus_name_acquired(unit, Instant::now());

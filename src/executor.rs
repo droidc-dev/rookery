@@ -62,7 +62,9 @@
 //!
 //! Not here yet: what happens to other units when one stops or fails on its own (`BindsTo=` and
 //! `PartOf=` propagation, `OnFailure=`, `OnSuccess=`, `Upholds=`, `StopWhenUnneeded=`),
-//! `JobTimeoutAction=` other than `none`, start rate limits, the watchdog and `RuntimeMaxSec=`.
+//! `JobTimeoutAction=` and `StartLimitAction=` other than `none`, and the watchdog. Start limits
+//! and `RuntimeMaxSec=` are the lifecycle's ([`crate::lifecycle`]); a start a condition rules out
+//! never reaches it, so it isn't counted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -968,10 +970,21 @@ impl Executor {
         // A new activation, however it came about: from dead, a restart, or a start that waited
         // for the service to stop on its own (from a stopping state straight to starting).
         let before = s.activations();
+        let hits = s.start_limit_hits();
         let actions = call(s);
         if s.activations() != before {
             self.effects
                 .push(Effect::NewInvocation { unit: unit.clone() });
+        }
+        if s.start_limit_hits() != hits {
+            let limit = s.config().start_limit;
+            let interval = limit
+                .interval
+                .map_or_else(|| "infinity".to_string(), |i| format!("{i:?}"));
+            self.log(format!(
+                "{unit}: start request repeated too quickly (StartLimitBurst={} within {interval}), refusing to start",
+                limit.burst
+            ));
         }
         self.handle(unit, actions, now);
     }
@@ -1121,6 +1134,14 @@ impl Executor {
     pub fn bus_name_acquired(&mut self, unit: &UnitName, now: Instant) -> Vec<Effect> {
         self.with_service(unit, now, |s| s.bus_name_acquired(now));
         self.take()
+    }
+
+    /// `systemctl reset-failed`: a failed service becomes inactive, and the starts counted against
+    /// its `StartLimitBurst=` are forgotten. Other units keep no failed state here.
+    pub fn reset_failed(&mut self, unit: &UnitName) {
+        if let Some(Kind::Service(s)) = self.units.get_mut(unit) {
+            s.reset_failed();
+        }
     }
 }
 
@@ -1799,6 +1820,43 @@ mod tests {
             self.spawned(unit, Role::Main, pid);
             assert_eq!(self.state(unit), "active");
         }
+    }
+
+    #[test]
+    fn a_start_ruled_out_by_a_condition_is_not_counted_against_the_start_limit() {
+        let dir = TempDir::new();
+        let flag = dir.path().join("flag");
+        let mut t = units(&[(
+            "a.service",
+            &format!(
+                "ConditionPathExists={}\nStartLimitBurst=1\n[Service]\nExecStart=/bin/a\n",
+                flag.display()
+            ),
+        )]);
+        for _ in 0..3 {
+            let effects = t.request("a.service", JobType::Start);
+            assert_eq!(effects.last().unwrap(), "a.service start done");
+            assert_eq!(t.state("a.service"), "inactive");
+        }
+        dir.write("flag", "");
+        t.up("a.service", 10);
+        t.request("a.service", JobType::Stop);
+        t.exit("a.service", 10, 0);
+        // The second start that runs is over the limit.
+        let effects = t.request("a.service", JobType::Start);
+        assert_eq!(
+            effects,
+            [
+                "log a.service: start request repeated too quickly (StartLimitBurst=1 within 10s), refusing to start",
+                "a.service start failed"
+            ]
+        );
+        assert_eq!(t.state("a.service"), "failed");
+        let s = t.ex.service(&n("a.service")).unwrap();
+        assert_eq!(s.result().as_str(), "start-limit-hit");
+        t.ex.reset_failed(&n("a.service"));
+        assert_eq!(t.state("a.service"), "inactive");
+        t.up("a.service", 11);
     }
 
     #[test]

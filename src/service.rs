@@ -14,6 +14,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::limits::StartLimit;
 use crate::loader::LoadedUnit;
 use crate::name::UnitType;
 use crate::specifier::{self, SpecContext};
@@ -335,8 +336,12 @@ pub struct ServiceConfig {
     /// `None` is `infinity`.
     pub timeout_start: Option<Duration>,
     pub timeout_stop: Option<Duration>,
+    /// `RuntimeMaxSec=`: how long the service may run once started. Only `infinity` turns it off;
+    /// `0` is taken as written (systemd parses it as a plain time span, unlike `TimeoutSec=`).
     pub runtime_max: Option<Duration>,
     pub watchdog: Option<Duration>,
+    /// `StartLimitIntervalSec=` and `StartLimitBurst=` (in `[Unit]`, or in `[Service]` as before).
+    pub start_limit: StartLimit,
     pub success_exit_status: ExitStatusSet,
     pub restart_prevent_exit_status: ExitStatusSet,
     pub restart_force_exit_status: ExitStatusSet,
@@ -863,6 +868,10 @@ impl<'a> Reader<'a> {
         } else {
             NotifyAccess::None
         };
+        let (start_limit, limit_warnings) = StartLimit::read(self.unit);
+        for w in limit_warnings {
+            self.warn(&w.key, &w.value, w.message);
+        }
         let standard_input = self.stdio("StandardInput", Stdio::Null);
         let standard_output = self.stdio("StandardOutput", Stdio::Journal);
         let standard_error = self.stdio("StandardError", Stdio::Inherit);
@@ -888,6 +897,7 @@ impl<'a> Reader<'a> {
             timeout_stop,
             runtime_max: self.span("RuntimeMaxSec").unwrap_or(None),
             watchdog,
+            start_limit,
             success_exit_status: self.exit_statuses("SuccessExitStatus"),
             restart_prevent_exit_status: self.exit_statuses("RestartPreventExitStatus"),
             restart_force_exit_status: self.exit_statuses("RestartForceExitStatus"),
@@ -997,6 +1007,7 @@ mod tests {
         assert_eq!(c.timeout_stop, Some(DEFAULT_TIMEOUT));
         assert_eq!(c.runtime_max, None);
         assert_eq!(c.watchdog, None);
+        assert_eq!(c.start_limit, StartLimit::default());
         assert_eq!(c.notify_access, NotifyAccess::None);
         assert_eq!(c.kill_mode, KillMode::ControlGroup);
         assert_eq!(c.kill_signal, 15);
@@ -1100,6 +1111,22 @@ mod tests {
         assert_eq!(
             warned("[Service]\nType=dbus\nExecStart=/a\n"),
             ["Type=dbus: Type=dbus needs BusName="]
+        );
+    }
+
+    #[test]
+    fn start_limits_are_part_of_the_config() {
+        let c = ok("[Unit]\nStartLimitBurst=2\n[Service]\nExecStart=/a\nStartLimitInterval=1min\n");
+        assert_eq!(
+            c.start_limit,
+            StartLimit {
+                interval: Some(Duration::from_secs(60)),
+                burst: 2
+            }
+        );
+        assert_eq!(
+            warned("[Service]\nExecStart=/a\nStartLimitBurst=-1\n"),
+            ["StartLimitBurst=-1: not a number, ignored"]
         );
     }
 
