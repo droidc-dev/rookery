@@ -88,17 +88,23 @@ impl Default for StartLimit {
 }
 
 impl StartLimit {
-    /// Reads `unit`'s start limit. As in systemd, the settings are honoured in `[Service]` too
-    /// (where they used to live), `StartLimitInterval=` is the old name of
-    /// `StartLimitIntervalSec=`, and the last assignment of any of these spellings wins. An empty
-    /// one resets to the default.
+    /// Reads `unit`'s start limit. As in systemd, `StartLimitInterval=` is the old name of
+    /// `StartLimitIntervalSec=`, and `[Service]` still takes the old settings from where they
+    /// used to live, `StartLimitInterval=` and `StartLimitBurst=` (not `StartLimitIntervalSec=`,
+    /// which systemd never read there). The last assignment of any of these wins; an empty one
+    /// resets to the default.
     #[must_use]
     pub fn read(unit: &LoadedUnit) -> (StartLimit, Vec<LimitWarning>) {
         let mut limit = StartLimit::default();
         let mut warnings = Vec::new();
         let last = |keys: &[&str]| {
             unit.assignments.iter().rev().find(|a| {
-                matches!(a.section.as_str(), "Unit" | "Service") && keys.contains(&a.key.as_str())
+                keys.contains(&a.key.as_str())
+                    && match a.section.as_str() {
+                        "Unit" => true,
+                        "Service" => a.key != "StartLimitIntervalSec",
+                        _ => false,
+                    }
             })
         };
         if let Some(a) = last(&["StartLimitIntervalSec", "StartLimitInterval"]) {
@@ -236,8 +242,14 @@ mod tests {
         // The old names and the old section, as host units still use them.
         let l = start_limit("[Unit]\nStartLimitInterval=200\n").0;
         assert_eq!(l.interval, secs(200));
-        let l = start_limit("[Service]\nStartLimitBurst=3\nStartLimitIntervalSec=10min\n").0;
+        let l = start_limit("[Service]\nStartLimitBurst=3\nStartLimitInterval=10min\n").0;
         assert_eq!((l.interval, l.burst), (secs(600), 3));
+        // `[Service]` never had the new name.
+        let l = start_limit(
+            "[Unit]\nStartLimitIntervalSec=1min\n[Service]\nStartLimitIntervalSec=10min\n",
+        )
+        .0;
+        assert_eq!(l.interval, secs(60));
         // The last assignment wins, whichever section or name it uses; an empty one resets.
         let l = start_limit(
             "[Unit]\nStartLimitIntervalSec=5\nStartLimitBurst=1\n[Service]\nStartLimitInterval=7\nStartLimitBurst=\n",

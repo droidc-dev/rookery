@@ -139,8 +139,8 @@ const INSTALL_KEYS: &[&str] = &[
 ];
 
 const SERVICE_KEYS: &[&str] = &[
-    // `[Unit]` settings systemd still reads here, where they used to be.
-    "StartLimitIntervalSec",
+    // `[Unit]` settings systemd still reads here, where they used to be (under their old names:
+    // never `StartLimitIntervalSec=`).
     "StartLimitInterval",
     "StartLimitBurst",
     "StartLimitAction",
@@ -426,6 +426,15 @@ mod tests {
         );
         assert_eq!(classify(s, "Service", "User"), Support::Ignored(NO_USERS));
         assert_eq!(classify(s, "Service", "Bogus"), Support::Unknown);
+        // Only the old start-limit names are read in `[Service]`, as by systemd.
+        assert_eq!(
+            classify(s, "Service", "StartLimitIntervalSec"),
+            Support::Unknown
+        );
+        assert_ne!(
+            classify(s, "Service", "StartLimitInterval"),
+            Support::Unknown
+        );
         assert_eq!(
             classify(UnitType::Socket, "Socket", "ListenStream"),
             Support::Planned

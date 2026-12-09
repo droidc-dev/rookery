@@ -340,7 +340,8 @@ pub struct ServiceConfig {
     /// `0` is taken as written (systemd parses it as a plain time span, unlike `TimeoutSec=`).
     pub runtime_max: Option<Duration>,
     pub watchdog: Option<Duration>,
-    /// `StartLimitIntervalSec=` and `StartLimitBurst=` (in `[Unit]`, or in `[Service]` as before).
+    /// `StartLimitIntervalSec=` and `StartLimitBurst=` (in `[Unit]`, or under their old names
+    /// `StartLimitInterval=` and `StartLimitBurst=` in `[Service]`, as before).
     pub start_limit: StartLimit,
     pub success_exit_status: ExitStatusSet,
     pub restart_prevent_exit_status: ExitStatusSet,

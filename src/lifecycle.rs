@@ -507,10 +507,12 @@ impl Service {
         self.start_limit_hits
     }
 
-    /// `systemctl reset-failed`: forgets the starts counted against `StartLimitBurst=` and the
-    /// service's result, and a failed service becomes inactive.
+    /// `systemctl reset-failed`: forgets the starts counted against `StartLimitBurst=`, the
+    /// automatic restarts (`NRestarts`) and the service's result, and a failed service becomes
+    /// inactive.
     pub fn reset_failed(&mut self) {
         self.start_counter.reset();
+        self.restarts = 0;
         self.result = ServiceResult::Success;
         if self.state == SubState::Failed {
             self.state = SubState::Dead;
@@ -2296,7 +2298,7 @@ mod tests {
     #[test]
     fn automatic_restarts_count_against_the_start_limit() {
         let settings =
-            "ExecStart=/bin/main\nRestart=always\nStartLimitBurst=3\nStartLimitIntervalSec=10\n";
+            "ExecStart=/bin/main\nRestart=always\nStartLimitBurst=3\nStartLimitInterval=10\n";
         let mut t = service(settings);
         t.start();
         let mut pid = 100;
@@ -2323,8 +2325,10 @@ mod tests {
         t.at(1.0);
         assert_eq!(t.start(), ["job Failed"]);
         assert_eq!(t.service.activations(), 3);
-        // reset-failed forgets the count.
+        // reset-failed forgets the count, and the automatic restarts (NRestarts).
+        assert_eq!(t.service.restarts(), 3);
         t.service.reset_failed();
+        assert_eq!(t.service.restarts(), 0);
         assert_eq!(t.state(), "dead");
         assert_eq!(t.service.result(), ServiceResult::Success);
         assert_eq!(t.start(), ["timer 91", "spawn main /bin/main (fork)"]);
@@ -2365,7 +2369,7 @@ mod tests {
         }
         assert_eq!(t.start(), ["job Failed"]);
         // And 0 turns the limit off.
-        let mut t = service("ExecStart=/bin/main\nStartLimitIntervalSec=0\n");
+        let mut t = service("ExecStart=/bin/main\nStartLimitInterval=0\n");
         for _ in 0..20 {
             t.start();
             t.spawned(Role::Main, 100);
