@@ -1,0 +1,261 @@
+name: nightly
+
+# Long-running checks that don't fit in a PR: fuzzing rookery's parsers of untrusted input (unit
+# files, notify datagrams, tmpfiles lines and the like) and a full cargo-mutants run. Runs every
+# night against main and on demand. Same shape as droidc's nightly.yml.
+#
+# - Fuzz: each target in fuzz/Cargo.toml runs for FUZZ_SECONDS, starting from the corpus the last
+#   nightly kept. A crash fails its job and uploads the input that caused it. The targets are read
+#   from fuzz/Cargo.toml, so a new [[bin]] there is fuzzed without editing this file; with no fuzz/
+#   (droidc-dev/rookery#21) the fuzz job is skipped.
+# - Mutants: report-only. Missed mutants (code whose tests still pass when it changes) go to the job
+#   summary and the uploaded mutants.out; the job stays green unless ENFORCE is "true". Skipped
+#   until there is a Cargo workspace (droidc-dev/rookery#25).
+# - Issues: after a scheduled run, a fuzz crash opens (or comments on) one issue per target, and the
+#   missed mutants are kept in one tracking issue, both labelled `nightly`, so neither depends on
+#   someone reading the run.
+on:
+  schedule:
+    - cron: "17 7 * * *" # 07:17 UTC
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: Seconds per fuzz target
+        default: "300"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  ENFORCE: "false"
+
+jobs:
+  detect:
+    name: List the workspace and fuzz targets
+    runs-on: ubuntu-latest
+    outputs:
+      cargo: ${{ steps.detect.outputs.cargo }}
+      fuzz_targets: ${{ steps.detect.outputs.fuzz_targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: detect
+        run: |
+          set -euo pipefail
+          if [ -f Cargo.toml ]; then echo "cargo=true"; else echo "cargo=false"; fi >> "$GITHUB_OUTPUT"
+          targets='[]'
+          if [ -f fuzz/Cargo.toml ]; then
+            # The fuzz crate is its own workspace, so its metadata lists only its [[bin]] targets.
+            targets=$(cargo metadata --no-deps --format-version 1 --manifest-path fuzz/Cargo.toml \
+              | jq -c '[.packages[].targets[] | select(.kind | index("bin")) | .name] | sort')
+          fi
+          echo "fuzz_targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "Fuzz targets: $targets" >> "$GITHUB_STEP_SUMMARY"
+
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    needs: detect
+    if: needs.detect.outputs.fuzz_targets != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read # download the corpus the last nightly kept
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.detect.outputs.fuzz_targets) }}
+    env:
+      TARGET: ${{ matrix.target }}
+      FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '300' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install nightly Rust
+        run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-fuzz
+      - name: Restore the corpus
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p "fuzz/corpus/$TARGET"
+          run=$(gh run list -R "$REPO" --workflow nightly.yml --branch main --status success \
+            --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [ -n "$run" ]; then
+            gh run download "$run" -R "$REPO" -n "fuzz-corpus-$TARGET" -D "fuzz/corpus/$TARGET" \
+              || echo "No corpus from run $run; starting fresh"
+          fi
+          echo "Corpus starts with $(find "fuzz/corpus/$TARGET" -type f | wc -l) inputs" >> "$GITHUB_STEP_SUMMARY"
+      - name: cargo fuzz run ${{ matrix.target }}
+        run: |
+          cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$TARGET" "fuzz/corpus/$TARGET" -- \
+            -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -timeout=10
+      - name: Minimize the corpus
+        if: success()
+        run: cargo +nightly fuzz cmin --target x86_64-unknown-linux-gnu "$TARGET" "fuzz/corpus/$TARGET"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: success()
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: fuzz/corpus/${{ matrix.target }}
+          retention-days: 30
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          retention-days: 90
+
+  mutants:
+    name: Mutants (shard ${{ matrix.shard }}/4)
+    needs: detect
+    if: needs.detect.outputs.cargo == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-mutants
+      - name: cargo mutants (shard ${{ matrix.shard }} of 4)
+        run: |
+          status=0
+          cargo mutants --workspace --shard "$SHARD/4" --no-shuffle --timeout-multiplier 3 \
+            --output mutants-shard || status=$?
+          out=mutants-shard/mutants.out
+          {
+            echo "### Mutants, shard $SHARD of 4"
+            echo
+            for f in caught missed timeout unviable; do
+              printf -- '- %s: %s\n' "$f" "$(wc -l < "$out/$f.txt" 2>/dev/null || echo 0)"
+            done
+            if [ -s "$out/missed.txt" ]; then
+              echo
+              echo "Missed (tests still pass with this change):"
+              echo '```'
+              head -50 "$out/missed.txt"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          # cargo-mutants exits 2 for missed mutants and 3 for timeouts; other codes are real failures.
+          case "$status" in
+            0) ;;
+            2|3) if [ "$ENFORCE" = true ]; then exit "$status"; fi
+                 echo "::warning::cargo-mutants shard $SHARD found missed or timed-out mutants (report-only)" ;;
+            *) exit "$status" ;;
+          esac
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: mutants-shard/mutants.out
+          retention-days: 30
+
+  issues:
+    name: File nightly findings as issues
+    needs: [fuzz, mutants]
+    # Only the scheduled run on main files issues; a manual run is someone already looking.
+    if: always() && github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # read this run's jobs and artifacts
+      issues: write # open and update the findings issues
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      MUTANTS_RESULT: ${{ needs.mutants.result }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: mutants-shard-*
+          path: mutants
+        # A run where every mutants shard failed before uploading (or was skipped) still files its
+        # fuzz crashes.
+        continue-on-error: true
+      - name: Label
+        run: gh label create nightly -R "$REPO" --color BFD4F2 --description "Found by the nightly fuzz or mutation run" --force
+      - name: Fuzz crashes
+        run: |
+          # One open issue per target: a new crash comments on it instead of opening another.
+          gh run view "$RUN_ID" -R "$REPO" --json jobs \
+            --jq '.jobs[] | select(.name | startswith("Fuzz ")) | select(.conclusion == "failure") | .name | ltrimstr("Fuzz ")' \
+            > crashed.txt
+          while read -r target; do
+            [ -n "$target" ] || continue
+            title="Nightly fuzz crash: $target"
+            # shellcheck disable=SC2016 # the backticks are Markdown for the issue body
+            body=$(printf 'The nightly fuzz job for `%s` failed.\n\nRun: %s\n\nIf it found a crash, the input is the run artifact `fuzz-crash-%s`; reproduce it with `cargo +nightly fuzz run %s <input>`. If there is no such artifact, the target failed to build or run.\n' \
+              "$target" "$RUN_URL" "$target" "$target")
+            num=$(gh issue list -R "$REPO" --state open --label nightly --search "\"$title\" in:title" \
+              --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -1)
+            if [ -n "$num" ]; then
+              gh issue comment "$num" -R "$REPO" --body "$body"
+              echo "- $target: commented on #$num" >> "$GITHUB_STEP_SUMMARY"
+            else
+              url=$(gh issue create -R "$REPO" --title "$title" --label nightly --body "$body")
+              echo "- $target: opened $url" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done < crashed.txt
+          [ -s crashed.txt ] || echo "No fuzz crashes" >> "$GITHUB_STEP_SUMMARY"
+      - name: Missed mutants
+        # A skipped mutants job (no workspace yet) says nothing about missed mutants, so it must not
+        # close the tracking issue either.
+        if: env.MUTANTS_RESULT != 'skipped'
+        run: |
+          # One tracking issue holds the latest list; it is rewritten each night and closed when empty.
+          title="Nightly mutation testing: missed mutants"
+          # shellcheck disable=SC2094 # reads mutants/*/missed.txt, writes ./missed.txt
+          find mutants -name missed.txt -exec cat {} + 2>/dev/null | sort -u > missed.txt || true
+          n=$(wc -l < missed.txt)
+          num=$(gh issue list -R "$REPO" --state open --label nightly --search "\"$title\" in:title" \
+            --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -1)
+          if [ "$n" -eq 0 ]; then
+            if [ -n "$num" ]; then gh issue close "$num" -R "$REPO" --reason completed --comment "No missed mutants in $RUN_URL"; fi
+            echo "No missed mutants" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "The nightly cargo-mutants run found $n mutants that the tests don't catch: each line is a change"
+            echo "to the code that every test still passes with. Add or tighten a test so it fails, or mark the"
+            echo "mutant as not worth testing."
+            echo
+            echo "Latest run: $RUN_URL"
+            echo
+            echo '```'
+            head -300 missed.txt
+            echo '```'
+            if [ "$n" -gt 300 ]; then echo; echo "The first 300 are shown; the rest are in the run's mutants-shard-* artifacts."; fi
+          } > body.md
+          if [ -n "$num" ]; then
+            gh issue edit "$num" -R "$REPO" --body-file body.md
+            echo "Updated #$num ($n missed)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            url=$(gh issue create -R "$REPO" --title "$title" --label nightly --body-file body.md)
+            echo "Opened $url ($n missed)" >> "$GITHUB_STEP_SUMMARY"
+          fi
