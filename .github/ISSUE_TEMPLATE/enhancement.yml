@@ -1,0 +1,23 @@
+name: Enhancement
+description: Something rookery should do that it doesn't yet, such as a unit option or systemd feature
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What rookery should do
+      description: The behaviour you want. For a systemd feature, link the systemd documentation for it.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: What needs it, for example the units of an image that don't work without it.
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: Ideas for how
+      description: Optional. Constraints to keep in mind (no cgroups or namespaces, no root, Android's seccomp filter).
