@@ -1,6 +1,6 @@
 //! The job runner: an [`Executor`] connected to real processes. It plans requests with
 //! [`Transaction::plan`], spawns commands with [`crate::exec`], tracks and signals processes with a
-//! [`Tracker`], hears `sd_notify` messages on a [`NotifySocket`], and keeps the services' timers.
+//! [`Tracker`], hears `sd_notify` messages on a [`NotifySocket`], and keeps the services' timers and the jobs' timeouts.
 //!
 //! [`Runner::step`] waits until something happens (a child exits, a notification arrives, a timer
 //! is due) or a short tick passes, and feeds it to the executor. Processes that aren't the
@@ -67,6 +67,8 @@ pub struct Runner {
     shell: Option<String>,
     invocations: BTreeMap<UnitName, String>,
     timers: BTreeMap<UnitName, Instant>,
+    /// Job timeouts, by job id.
+    job_timers: BTreeMap<u32, Instant>,
     finished: Vec<(JobInfo, JobResult)>,
     log: Vec<String>,
 }
@@ -97,6 +99,7 @@ impl Runner {
             shell: config.shell,
             invocations: BTreeMap::new(),
             timers: BTreeMap::new(),
+            job_timers: BTreeMap::new(),
             finished: Vec::new(),
             log: Vec::new(),
         })
@@ -171,7 +174,7 @@ impl Runner {
     pub fn step(&mut self, max_wait: Duration) {
         let now = Instant::now();
         let mut wait = max_wait;
-        if let Some(next) = self.timers.values().min() {
+        if let Some(next) = self.timers.values().chain(self.job_timers.values()).min() {
             wait = wait.min(next.saturating_duration_since(now));
         }
         if !self.tracker.is_idle() {
@@ -255,6 +258,17 @@ impl Runner {
         for unit in due {
             self.timers.remove(&unit);
             let effects = self.executor.timer(&unit, now);
+            self.apply(effects);
+        }
+        let due: Vec<u32> = self
+            .job_timers
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(job, _)| *job)
+            .collect();
+        for job in due {
+            self.job_timers.remove(&job);
+            let effects = self.executor.job_timer(job, now);
             self.apply(effects);
         }
     }
@@ -349,6 +363,13 @@ impl Runner {
                 } => {
                     let pid = self.find_main_pid(&unit, pid_file, guess);
                     self.executor.main_pid_found(&unit, pid, now)
+                }
+                Effect::JobTimer { job, at } => {
+                    match at {
+                        Some(at) => self.job_timers.insert(job, at),
+                        None => self.job_timers.remove(&job),
+                    };
+                    continue;
                 }
                 Effect::JobFinished { job, result } => {
                     self.finished.push((job, result));

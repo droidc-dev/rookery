@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::loader::LoadedUnit;
+use crate::name::UnitType;
 use crate::specifier::{self, SpecContext};
 use crate::syntax;
 use crate::time;
@@ -399,6 +400,15 @@ impl ServiceConfig {
         }
         matches(&self.restart_force_exit_status) || self.restart.applies(cause)
     }
+}
+
+/// Whether a reload job applies to `unit` (`CanReload`): a service with `ExecReload=` commands, or
+/// with `Type=notify-reload`, whose reload is a signal and a notification.
+#[must_use]
+pub fn can_reload(unit: &LoadedUnit) -> bool {
+    unit.id.ty() == UnitType::Service
+        && (unit.value("Service", "Type") == Some("notify-reload")
+            || !unit.list("Service", "ExecReload").is_empty())
 }
 
 const SIGHUP: i32 = 1;
@@ -1396,5 +1406,40 @@ mod tests {
             !ok("[Service]\nRestartForceExitStatus=0\nRestartPreventExitStatus=0\n")
                 .should_restart(Code { clean: true }, Some(0), None)
         );
+    }
+
+    #[test]
+    fn which_services_can_reload() {
+        let dir = TempDir::new();
+        for (name, body) in [
+            (
+                "exec.service",
+                "[Service]\nExecStart=/a\nExecReload=/bin/kill -HUP $MAINPID\n",
+            ),
+            (
+                "notify.service",
+                "[Service]\nType=notify-reload\nExecStart=/a\n",
+            ),
+            ("plain.service", "[Service]\nType=notify\nExecStart=/a\n"),
+            (
+                "reset.service",
+                "[Service]\nExecStart=/a\nExecReload=/b\nExecReload=\n",
+            ),
+            (
+                "again.service",
+                "[Service]\nExecStart=/a\nExecReload=\nExecReload=/b\n",
+            ),
+            ("a.target", "[Unit]\nDescription=t\n"),
+        ] {
+            dir.write(&format!("units/{name}"), body);
+        }
+        let loader = Loader::new(SearchPath::from_dirs([dir.path().join("units")]));
+        let can = |name: &str| can_reload(&loader.load_str(name).unwrap());
+        assert!(can("exec.service"));
+        assert!(can("notify.service"));
+        assert!(!can("plain.service"));
+        assert!(!can("reset.service"));
+        assert!(can("again.service"));
+        assert!(!can("a.target"));
     }
 }

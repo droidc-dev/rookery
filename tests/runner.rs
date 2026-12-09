@@ -1,5 +1,6 @@
 //! The job runner with real processes: a target's dependencies started in order, a failed
-//! requirement, the unit types the stand-in doesn't run, a forking daemon, a restart and stops.
+//! requirement, the unit types the stand-in doesn't run, a forking daemon, an automatic restart,
+//! reload and restart jobs, and stops.
 //! Its own test binary, because it makes the process a child subreaper, which is process-wide.
 
 use std::collections::BTreeMap;
@@ -99,7 +100,7 @@ fn running_a_target() {
     write(
         &dir,
         "daemon.service",
-        "[Service]\nExecStart=/bin/sleep 30\nExecStopPost=/bin/sh -c 'echo \"$SERVICE_RESULT $EXIT_CODE $EXIT_STATUS\" > DIR/daemon-stop'\n",
+        "[Service]\nExecStart=/bin/sleep 30\nExecReload=/bin/sh -c 'echo $MAINPID >> DIR/reloads'\nRestartKillSignal=SIGINT\nExecStopPost=/bin/sh -c 'echo \"$SERVICE_RESULT $EXIT_CODE $EXIT_STATUS\" > DIR/daemon-stop'\n",
     );
     write(
         &dir,
@@ -230,6 +231,58 @@ fn running_a_target() {
         .unwrap();
     run_until(r, "extra.service", Runner::is_idle);
     assert_eq!(state(r, "extra.service"), ActiveState::Active);
+    r.take_finished();
+
+    // A reload runs ExecReload= with $MAINPID, and leaves the daemon running.
+    let main = |r: &Runner| {
+        r.executor()
+            .service(&n("daemon.service"))
+            .unwrap()
+            .main_pid()
+    };
+    let first = main(r).unwrap();
+    r.request(&n("daemon.service"), JobType::Reload, JobMode::Replace)
+        .unwrap();
+    run_until(r, "the reload", Runner::is_idle);
+    let finished: Vec<String> = r
+        .take_finished()
+        .into_iter()
+        .map(|(job, result)| format!("{} {} {result}", job.unit, job.ty))
+        .collect();
+    assert_eq!(finished, ["daemon.service reload done"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("reloads")).unwrap(),
+        format!("{first}\n")
+    );
+    assert_eq!(main(r), Some(first));
+    // A restart stops it with RestartKillSignal= and starts a new process, under a new
+    // invocation id; one job, one result.
+    let first_id = r.invocation_id(&n("daemon.service")).unwrap().to_string();
+    r.request(&n("daemon.service"), JobType::Restart, JobMode::Replace)
+        .unwrap();
+    run_until(r, "the restart", Runner::is_idle);
+    let finished: Vec<String> = r
+        .take_finished()
+        .into_iter()
+        .map(|(job, result)| format!("{} {} {result}", job.unit, job.ty))
+        .collect();
+    assert_eq!(finished, ["daemon.service restart done"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("daemon-stop")).unwrap(),
+        "success killed INT\n"
+    );
+    assert_eq!(state(r, "daemon.service"), ActiveState::Active);
+    assert_ne!(main(r), Some(first));
+    assert_ne!(r.invocation_id(&n("daemon.service")).unwrap(), first_id);
+    // try-restart of a unit that is down does nothing.
+    r.request(
+        &n("needs-fails.service"),
+        JobType::TryRestart,
+        JobMode::Replace,
+    )
+    .unwrap();
+    run_until(r, "the try-restart", Runner::is_idle);
+    assert_eq!(state(r, "needs-fails.service"), ActiveState::Inactive);
     r.take_finished();
 
     // Stops: the daemon's ExecStopPost= sees how it ended.

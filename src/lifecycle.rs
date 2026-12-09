@@ -8,7 +8,10 @@
 //! it reports that none are left with [`Service::processes_gone`].
 //!
 //! The states and results are named as `systemctl` shows them (`SubState`, `ActiveState`,
-//! `Result`). Not here yet: reloading (`ExecReload=`, `Type=notify-reload`'s `RELOADING=1`), the
+//! `Result`). [`Service::reload`] runs `ExecReload=` (and for `Type=notify-reload` sends
+//! `ReloadSignal=` and waits for `READY=1`) under `TimeoutStartSec=`; a reload that fails or runs
+//! late fails the job and the service runs on. [`Service::restart`] stops with
+//! `RestartKillSignal=` and starts again without passing through inactive. Not here yet: the
 //! watchdog, `RuntimeMaxSec=`, `ExitType=cgroup`, start rate limits, and acting on `STOPPING=1`,
 //! which is accepted and otherwise ignored.
 
@@ -27,6 +30,7 @@ pub enum ActiveState {
     Inactive,
     Activating,
     Active,
+    Reloading,
     Deactivating,
     Failed,
 }
@@ -38,6 +42,7 @@ impl ActiveState {
             ActiveState::Inactive => "inactive",
             ActiveState::Activating => "activating",
             ActiveState::Active => "active",
+            ActiveState::Reloading => "reloading",
             ActiveState::Deactivating => "deactivating",
             ActiveState::Failed => "failed",
         }
@@ -55,6 +60,12 @@ pub enum SubState {
     Running,
     /// Its processes are gone, and `RemainAfterExit=yes` keeps it active.
     Exited,
+    /// `ExecReload=` commands running.
+    Reload,
+    /// `Type=notify-reload`: `ReloadSignal=` sent, waiting for `RELOADING=1`.
+    ReloadSignal,
+    /// Waiting for `READY=1` after `RELOADING=1`.
+    ReloadNotify,
     Stop,
     StopSigterm,
     StopSigkill,
@@ -76,6 +87,9 @@ impl SubState {
             SubState::StartPost => "start-post",
             SubState::Running => "running",
             SubState::Exited => "exited",
+            SubState::Reload => "reload",
+            SubState::ReloadSignal => "reload-signal",
+            SubState::ReloadNotify => "reload-notify",
             SubState::Stop => "stop",
             SubState::StopSigterm => "stop-sigterm",
             SubState::StopSigkill => "stop-sigkill",
@@ -97,6 +111,9 @@ impl SubState {
             | SubState::StartPost
             | SubState::AutoRestart => ActiveState::Activating,
             SubState::Running | SubState::Exited => ActiveState::Active,
+            SubState::Reload | SubState::ReloadSignal | SubState::ReloadNotify => {
+                ActiveState::Reloading
+            }
             SubState::Stop
             | SubState::StopSigterm
             | SubState::StopSigkill
@@ -153,6 +170,8 @@ pub enum Target {
     Control,
     /// Every process the manager tracks for the service, main and control included.
     All,
+    /// One process the service no longer waits for (an `ExecReload=` given up on).
+    Process(u32),
 }
 
 /// How a job ended.
@@ -187,10 +206,23 @@ pub enum Action {
     JobFinished(JobResult),
 }
 
+/// What a `Type=notify-reload` service said while its `ExecReload=` commands ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReloadNotified {
+    /// Nothing yet: it gets `ReloadSignal=` once they are done.
+    None,
+    /// `RELOADING=1`: no signal, wait for `READY=1`.
+    Reloading,
+    /// `RELOADING=1` then `READY=1`: it has reloaded already (systemd's `NOTIFY_RELOAD_READY`).
+    Ready,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Job {
+    /// A start job, or a restart's (whose stop runs first, with no job of its own).
     Start,
     Stop,
+    Reload,
 }
 
 /// One service, from its settings.
@@ -217,8 +249,16 @@ pub struct Service {
     stop_requested: bool,
     /// The start got as far as running (`ExecStop=` runs only then).
     started: bool,
-    /// A start job arrived while the service was stopping on its own: it starts once stopped.
+    /// A start job arrived while the service was stopping on its own, or a restart is stopping
+    /// it: it starts once stopped.
     start_queued: bool,
+    /// The stop under way is a restart's, which signals with `RestartKillSignal=`.
+    restarting: bool,
+    /// What arrived while `ExecReload=` ran: `RELOADING=1` means `Type=notify-reload` sends no
+    /// signal, and a `READY=1` after it means the reload is done once the commands are.
+    reload_notified: ReloadNotified,
+    /// Whether the service was `exited` (`RemainAfterExit=yes`, nothing running) before a reload.
+    reload_from_exited: bool,
     /// How often a start began, automatic restarts included.
     activations: u32,
     status: Option<String>,
@@ -245,6 +285,9 @@ impl Service {
             stop_requested: false,
             started: false,
             start_queued: false,
+            restarting: false,
+            reload_notified: ReloadNotified::None,
+            reload_from_exited: false,
             activations: 0,
             status: None,
             restarts: 0,
@@ -318,7 +361,11 @@ impl Service {
                 self.job = Some(Job::Start);
                 self.begin(now);
             }
-            SubState::Running | SubState::Exited => {
+            SubState::Running
+            | SubState::Exited
+            | SubState::Reload
+            | SubState::ReloadSignal
+            | SubState::ReloadNotify => {
                 self.actions.push(Action::JobFinished(JobResult::Done));
             }
             SubState::Condition | SubState::StartPre | SubState::Start | SubState::StartPost => {
@@ -344,11 +391,12 @@ impl Service {
     /// Stops the service, as a stop job, cancelling a start job in progress (or one waiting for
     /// the service to stop on its own).
     pub fn stop(&mut self, now: Instant) -> Vec<Action> {
-        if self.job == Some(Job::Start) {
+        if matches!(self.job, Some(Job::Start | Job::Reload)) {
             self.actions.push(Action::JobFinished(JobResult::Canceled));
         }
         self.job = Some(Job::Stop);
         self.start_queued = false;
+        self.restarting = false;
         self.stop_requested = true;
         match self.state {
             SubState::Dead | SubState::Failed => self.finish_job(JobResult::Done),
@@ -361,10 +409,84 @@ impl Service {
                 self.enter_signal(now, SubState::StopSigterm);
             }
             SubState::Running | SubState::Exited => self.enter_stop(now),
+            SubState::Reload | SubState::ReloadSignal | SubState::ReloadNotify => {
+                self.drop_reload_command();
+                self.enter_stop(now);
+            }
             // Already stopping: this job ends when that does.
             _ => {}
         }
         self.take()
+    }
+
+    /// Restarts the service, as a restart job: stops it, signalling with `RestartKillSignal=`, and
+    /// starts it again under a new activation; the job ends when that start does. A service that is
+    /// down is just started, and one already stopping on its own starts once stopped. The stop
+    /// passes from deactivating straight to activating, never through inactive, and doesn't
+    /// count as the service stopping on its own (no `Restart=`).
+    pub fn restart(&mut self, now: Instant) -> Vec<Action> {
+        match self.state {
+            SubState::Dead | SubState::Failed | SubState::AutoRestart => return self.start(now),
+            _ => {}
+        }
+        if matches!(self.job, Some(Job::Start | Job::Reload)) {
+            self.actions.push(Action::JobFinished(JobResult::Canceled));
+        }
+        self.job = Some(Job::Start);
+        self.start_queued = true;
+        self.stop_requested = true;
+        self.restarting = true;
+        match self.state {
+            SubState::Condition | SubState::StartPre | SubState::Start | SubState::StartPost => {
+                self.enter_signal(now, SubState::StopSigterm);
+            }
+            SubState::Running | SubState::Exited => self.enter_stop(now),
+            SubState::Reload | SubState::ReloadSignal | SubState::ReloadNotify => {
+                self.drop_reload_command();
+                self.enter_stop(now);
+            }
+            // Already stopping on its own: it starts once stopped.
+            _ => {}
+        }
+        self.take()
+    }
+
+    /// Reloads the service, as a reload job, if it is up (running, or exited with
+    /// `RemainAfterExit=yes`): runs `ExecReload=`, then for `Type=notify-reload` sends
+    /// `ReloadSignal=` to the main process and waits for `RELOADING=1` and `READY=1`. The start
+    /// timeout applies (`systemd.service(5)`, `TimeoutStartSec=`). A failing or late reload fails
+    /// the job and leaves the service running; a reload of a service that isn't up fails at once.
+    pub fn reload(&mut self, now: Instant) -> Vec<Action> {
+        match self.state {
+            SubState::Running | SubState::Exited => {}
+            // A reload the service began itself (`RELOADING=1`): the job ends with it.
+            SubState::Reload | SubState::ReloadSignal | SubState::ReloadNotify
+                if self.job.is_none() =>
+            {
+                self.job = Some(Job::Reload);
+                return self.take();
+            }
+            _ => {
+                self.actions.push(Action::JobFinished(JobResult::Failed));
+                return self.take();
+            }
+        }
+        self.job = Some(Job::Reload);
+        self.reload_from_exited = self.state == SubState::Exited;
+        self.reload_notified = ReloadNotified::None;
+        self.state = SubState::Reload;
+        self.arm(now, self.config.timeout_start);
+        let commands = self.config.exec_reload.clone();
+        self.run_commands(now, commands);
+        self.take()
+    }
+
+    /// Lets go of the current job without changing what the service is doing, for a job that timed
+    /// out (`JobTimeoutSec=`): no [`Action::JobFinished`] follows for it, and a start that waited
+    /// for the service to stop no longer happens.
+    pub fn abandon_job(&mut self) {
+        self.job = None;
+        self.start_queued = false;
     }
 
     /// A command started, as `pid`.
@@ -493,11 +615,30 @@ impl Service {
                 }
             }
         }
-        if notification.ready
-            && self.state == SubState::Start
-            && self.config.service_type.notifies()
-        {
-            self.enter_start_post(now);
+        if notification.reloading && self.config.service_type.notifies() {
+            match self.state {
+                // The service reloads on its own: no job, the start timeout applies.
+                SubState::Running => {
+                    self.reload_from_exited = false;
+                    self.state = SubState::ReloadNotify;
+                    self.arm(now, self.config.timeout_start);
+                }
+                // Before `ExecReload=` finished: no signal is needed.
+                SubState::Reload => self.reload_notified = ReloadNotified::Reloading,
+                SubState::ReloadSignal => self.state = SubState::ReloadNotify,
+                _ => {}
+            }
+        }
+        if notification.ready && self.config.service_type.notifies() {
+            match self.state {
+                SubState::Start => self.enter_start_post(now),
+                SubState::ReloadNotify => self.reload_done(JobResult::Done),
+                // Reloaded before `ExecReload=` finished: done as soon as it is.
+                SubState::Reload if self.reload_notified == ReloadNotified::Reloading => {
+                    self.reload_notified = ReloadNotified::Ready;
+                }
+                _ => {}
+            }
         }
         self.take()
     }
@@ -510,6 +651,11 @@ impl Service {
         self.deadline = None;
         self.configured_deadline = None;
         match self.state {
+            // A late reload fails, and the service runs on (`TimeoutStartSec=`).
+            SubState::Reload | SubState::ReloadSignal | SubState::ReloadNotify => {
+                self.drop_reload_command();
+                self.reload_done(JobResult::Failed);
+            }
             // A start, or a stop command, that took too long.
             SubState::Condition
             | SubState::StartPre
@@ -586,6 +732,7 @@ impl Service {
         self.result = ServiceResult::Success;
         self.main_exit = None;
         self.stop_requested = false;
+        self.restarting = false;
         self.started = false;
         self.state = SubState::Condition;
         self.arm(now, self.config.timeout_start);
@@ -626,6 +773,7 @@ impl Service {
             }
             SubState::StartPre => self.enter_start(now),
             SubState::StartPost => self.enter_running(now),
+            SubState::Reload => self.after_reload_commands(),
             SubState::Stop => self.enter_signal(now, SubState::StopSigterm),
             SubState::StopPost => self.enter_signal(now, SubState::FinalSigterm),
             _ => {}
@@ -668,7 +816,59 @@ impl Service {
                 self.fail(exit_result(signal));
                 self.run_next(now);
             }
+            // A failing `ExecReload=` fails the reload; the service runs on.
+            SubState::Reload => {
+                self.commands.clear();
+                self.reload_done(JobResult::Failed);
+            }
             _ => {}
+        }
+    }
+
+    /// `ExecReload=` is done: `Type=notify-reload` signals the main process unless it already said
+    /// `RELOADING=1` (and waits for `READY=1` unless that came too), anything else has reloaded.
+    fn after_reload_commands(&mut self) {
+        if self.config.service_type != ServiceType::NotifyReload
+            || self.reload_notified == ReloadNotified::Ready
+        {
+            self.reload_done(JobResult::Done);
+        } else if self.reload_notified == ReloadNotified::Reloading {
+            self.state = SubState::ReloadNotify;
+        } else if self.main_pid.is_some() {
+            self.state = SubState::ReloadSignal;
+            self.actions.push(Action::Kill {
+                target: Target::Main,
+                signal: self.config.reload_signal,
+            });
+        } else {
+            // Nothing to signal (exited, with `RemainAfterExit=yes`).
+            self.reload_done(JobResult::Done);
+        }
+    }
+
+    /// The reload ended: back to running (or exited), and its job, if any, ends with `result`.
+    fn reload_done(&mut self, result: JobResult) {
+        self.state = if self.reload_from_exited {
+            SubState::Exited
+        } else {
+            SubState::Running
+        };
+        self.set_deadline(None);
+        if self.job == Some(Job::Reload) {
+            self.finish_job(result);
+        }
+    }
+
+    /// Stops waiting for an `ExecReload=` command still running: it gets `KillSignal=` and is no
+    /// longer the control process (its exit is then ignored; stopping the service, by `KillMode=`,
+    /// catches it if it lingers).
+    fn drop_reload_command(&mut self) {
+        self.commands.clear();
+        if let Some(pid) = self.control_pid.take() {
+            self.actions.push(Action::Kill {
+                target: Target::Process(pid),
+                signal: self.config.kill_signal,
+            });
         }
     }
 
@@ -706,6 +906,12 @@ impl Service {
                     exit_result(signal)
                 });
                 self.enter_signal(now, SubState::StopSigterm);
+            }
+            // Gone in the middle of a reload, which fails; then as below.
+            SubState::Reload | SubState::ReloadSignal | SubState::ReloadNotify => {
+                self.drop_reload_command();
+                self.reload_done(JobResult::Failed);
+                self.main_exited(now, code, signal);
             }
             SubState::Running => {
                 if clean && self.config.remain_after_exit {
@@ -816,6 +1022,10 @@ impl Service {
         let final_kill = matches!(state, SubState::StopSigkill | SubState::FinalSigkill);
         let signal = if final_kill {
             self.config.final_kill_signal
+        } else if self.restarting {
+            self.config
+                .restart_kill_signal
+                .unwrap_or(self.config.kill_signal)
         } else {
             self.config.kill_signal
         };
@@ -1723,5 +1933,291 @@ mod tests {
         t.spawned(Role::Control, 10);
         assert_eq!(t.killed(10, 9), ["kill All 15", "kill All 18"]);
         assert_eq!(t.service.result(), ServiceResult::Signal);
+    }
+
+    impl T {
+        fn restart(&mut self) -> Vec<String> {
+            let a = self.service.restart(self.now);
+            self.show(a)
+        }
+
+        fn reload(&mut self) -> Vec<String> {
+            let a = self.service.reload(self.now);
+            self.show(a)
+        }
+
+        /// Starts the service and brings it to running, with `pid` as its main process.
+        fn up(&mut self, pid: u32) {
+            self.start();
+            self.spawned(Role::Main, pid);
+            if self.state() == "start" {
+                self.notify(pid, "READY=1");
+            }
+            assert_eq!(self.state(), "running");
+        }
+    }
+
+    #[test]
+    fn a_reload_runs_exec_reload_and_the_service_runs_on() {
+        let mut t = service("ExecStart=/bin/main\nExecReload=/bin/kill -HUP $MAINPID\nExecReload=/bin/check\nTimeoutStartSec=10\n");
+        t.up(100);
+        assert_eq!(t.reload(), ["timer 10", "spawn control /bin/kill"]);
+        assert_eq!(t.state(), "reload");
+        assert_eq!(t.service.active_state(), ActiveState::Reloading);
+        assert_eq!(t.service.active_state().as_str(), "reloading");
+        t.spawned(Role::Control, 101);
+        assert_eq!(t.exit(101, 0), ["spawn control /bin/check"]);
+        t.spawned(Role::Control, 102);
+        assert_eq!(t.exit(102, 0), ["timer off", "job Done"]);
+        assert_eq!(t.state(), "running");
+        assert_eq!(t.service.main_pid(), Some(100));
+        // A start while it is up has nothing to do.
+        assert_eq!(t.start(), ["job Done"]);
+    }
+
+    #[test]
+    fn a_failing_or_late_reload_fails_and_the_service_runs_on() {
+        let mut t = service(
+            "ExecStart=/bin/main\nExecReload=/bin/bad\nExecReload=/bin/never\nTimeoutStartSec=10\n",
+        );
+        t.up(100);
+        t.reload();
+        t.spawned(Role::Control, 101);
+        assert_eq!(t.exit(101, 1), ["timer off", "job Failed"]);
+        assert_eq!(t.state(), "running");
+        assert_eq!(t.service.result(), ServiceResult::Success);
+        // Too slow: the command is signalled and given up on, and its later exit is ignored.
+        t.at(20.0);
+        assert_eq!(t.reload(), ["timer 30", "spawn control /bin/bad"]);
+        t.spawned(Role::Control, 102);
+        assert_eq!(t.timer(30.0), ["kill Process(102) 15", "job Failed"]);
+        assert_eq!(t.state(), "running");
+        assert_eq!(t.service.control_pid(), None);
+        assert_eq!(t.killed(102, 15), [] as [String; 0]);
+        assert_eq!(t.state(), "running");
+        // The main process gone in the middle of a reload fails the reload, then the service.
+        t.reload();
+        t.spawned(Role::Control, 103);
+        assert_eq!(
+            t.killed(100, 9),
+            [
+                "kill Process(103) 15",
+                "timer off",
+                "job Failed",
+                "kill All 15",
+                "kill All 18",
+                "timer 120"
+            ]
+        );
+        assert_eq!(t.state(), "stop-sigterm");
+        assert_eq!(t.service.result(), ServiceResult::Signal);
+    }
+
+    #[test]
+    fn a_reload_of_a_service_that_is_not_up_fails_at_once() {
+        let mut t = service("ExecStart=/bin/main\nExecReload=/bin/reload\n");
+        assert_eq!(t.reload(), ["job Failed"]);
+        assert_eq!(t.state(), "dead");
+        t.start();
+        assert_eq!(t.reload(), ["job Failed"]);
+        assert_eq!(t.state(), "start");
+    }
+
+    #[test]
+    fn notify_reload_signals_and_waits_for_reloading_then_ready() {
+        let mut t = service(
+            "Type=notify-reload\nExecStart=/bin/main\nReloadSignal=SIGUSR1\nTimeoutStartSec=10\n",
+        );
+        t.up(100);
+        // No ExecReload=: the signal goes at once.
+        assert_eq!(t.reload(), ["timer 10", "kill Main 10"]);
+        assert_eq!(t.state(), "reload-signal");
+        // READY=1 before RELOADING=1 isn't the end of the reload.
+        assert_eq!(t.notify(100, "READY=1"), [] as [String; 0]);
+        assert_eq!(
+            t.notify(100, "RELOADING=1\nMONOTONIC_USEC=1"),
+            [] as [String; 0]
+        );
+        assert_eq!(t.state(), "reload-notify");
+        assert_eq!(t.notify(100, "READY=1"), ["timer off", "job Done"]);
+        assert_eq!(t.state(), "running");
+        // Never answering fails the reload.
+        t.reload();
+        assert_eq!(t.timer(10.0), ["job Failed"]);
+        assert_eq!(t.state(), "running");
+        // The service may reload on its own: no job, and it ends at READY=1.
+        assert_eq!(t.notify(100, "RELOADING=1"), ["timer 20"]);
+        assert_eq!(t.state(), "reload-notify");
+        // A reload job then joins it.
+        assert_eq!(t.reload(), [] as [String; 0]);
+        assert_eq!(t.notify(100, "READY=1"), ["timer off", "job Done"]);
+    }
+
+    #[test]
+    fn notify_reload_with_exec_reload_signals_after_it_unless_told_already() {
+        let mut t = service("Type=notify-reload\nExecStart=/bin/main\nExecReload=/bin/prep\n");
+        t.up(100);
+        assert_eq!(t.reload(), ["timer 90", "spawn control /bin/prep"]);
+        t.spawned(Role::Control, 101);
+        assert_eq!(t.exit(101, 0), ["kill Main 1"]);
+        assert_eq!(t.state(), "reload-signal");
+        t.notify(100, "RELOADING=1");
+        t.notify(100, "READY=1");
+        // RELOADING=1 while ExecReload= runs: no signal, straight to waiting for READY=1.
+        t.reload();
+        t.spawned(Role::Control, 102);
+        assert_eq!(t.notify(100, "RELOADING=1"), [] as [String; 0]);
+        assert_eq!(t.exit(102, 0), [] as [String; 0]);
+        assert_eq!(t.state(), "reload-notify");
+        assert_eq!(t.notify(100, "READY=1"), ["timer off", "job Done"]);
+        // RELOADING=1 and READY=1 both before ExecReload= exits: done when it does, in separate
+        // messages or in one.
+        for messages in [&["RELOADING=1", "READY=1"][..], &["RELOADING=1\nREADY=1"]] {
+            t.reload();
+            t.spawned(Role::Control, 103);
+            for m in messages {
+                assert_eq!(t.notify(100, m), [] as [String; 0]);
+            }
+            assert_eq!(t.state(), "reload");
+            assert_eq!(t.exit(103, 0), ["timer off", "job Done"]);
+            assert_eq!(t.state(), "running");
+        }
+        // READY=1 alone during ExecReload= doesn't count: the signal still goes.
+        t.reload();
+        t.spawned(Role::Control, 104);
+        t.notify(100, "READY=1");
+        assert_eq!(t.exit(104, 0), ["kill Main 1"]);
+        assert_eq!(t.state(), "reload-signal");
+        // A plain notify service may announce a reload of its own too; another type may not.
+        let mut t = service("Type=notify\nExecStart=/bin/main\n");
+        t.up(100);
+        assert_eq!(t.notify(100, "RELOADING=1"), ["timer 90"]);
+        assert_eq!(t.state(), "reload-notify");
+        let mut t = service("ExecStart=/bin/main\nNotifyAccess=all\n");
+        t.up(100);
+        assert_eq!(t.notify(100, "RELOADING=1"), [] as [String; 0]);
+        assert_eq!(t.state(), "running");
+    }
+
+    #[test]
+    fn a_reload_of_an_exited_service_returns_to_exited() {
+        let mut t = service(
+            "Type=oneshot\nRemainAfterExit=yes\nExecStart=/bin/setup\nExecReload=/bin/again\n",
+        );
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.exit(100, 0);
+        t.gone();
+        assert_eq!(t.state(), "exited");
+        assert_eq!(t.reload(), ["spawn control /bin/again"]);
+        t.spawned(Role::Control, 101);
+        assert_eq!(t.exit(101, 0), ["job Done"]);
+        assert_eq!(t.state(), "exited");
+    }
+
+    #[test]
+    fn a_stop_during_a_reload_cancels_it_and_stops() {
+        let mut t = service("ExecStart=/bin/main\nExecReload=/bin/reload\nExecStop=/bin/stop\n");
+        t.up(100);
+        t.reload();
+        t.spawned(Role::Control, 101);
+        assert_eq!(
+            t.stop(),
+            [
+                "job Canceled",
+                "kill Process(101) 15",
+                "spawn control /bin/stop"
+            ]
+        );
+        assert_eq!(t.state(), "stop");
+    }
+
+    #[test]
+    fn a_restart_stops_with_restart_kill_signal_and_starts_again() {
+        let mut t = service(
+            "ExecStart=/bin/main\nExecStop=/bin/stop\nRestartKillSignal=SIGINT\nRestart=always\n",
+        );
+        t.up(100);
+        assert_eq!(t.service.activations(), 1);
+        assert_eq!(t.restart(), ["timer 90", "spawn control /bin/stop"]);
+        t.spawned(Role::Control, 101);
+        // The stop timeout runs on from ExecStop=, with the same deadline.
+        assert_eq!(t.exit(101, 0), ["kill All 2", "kill All 18"]);
+        assert_eq!(t.state(), "stop-sigterm");
+        t.killed(100, 2);
+        // Never inactive in between, and no job result until the new start is done.
+        assert_eq!(t.gone(), ["spawn main /bin/main (fork)"]);
+        assert_eq!(t.state(), "start");
+        assert_eq!(t.service.activations(), 2);
+        // Restart= didn't count it: no automatic restart, nothing in NRestarts.
+        assert_eq!(t.service.restarts(), 0);
+        assert_eq!(t.spawned(Role::Main, 102), ["timer off", "job Done"]);
+        assert_eq!(t.state(), "running");
+        // A plain stop afterwards uses KillSignal= again.
+        assert_eq!(t.stop(), ["timer 90", "spawn control /bin/stop"]);
+        t.spawned(Role::Control, 103);
+        assert_eq!(t.exit(103, 0), ["kill All 15", "kill All 18"]);
+    }
+
+    #[test]
+    fn a_restart_of_a_service_that_is_down_or_stopping_starts_it() {
+        let mut t = service("ExecStart=/bin/main\nExecStopPost=/bin/clean\n");
+        assert_eq!(t.restart(), ["timer 90", "spawn main /bin/main (fork)"]);
+        t.spawned(Role::Main, 100);
+        // Stopping on its own: the restart waits for that, then starts.
+        t.exit(100, 1);
+        t.gone();
+        assert_eq!(t.state(), "stop-post");
+        assert_eq!(t.restart(), [] as [String; 0]);
+        t.spawned(Role::Control, 101);
+        assert_eq!(t.exit(101, 0), ["kill All 15", "kill All 18"]);
+        // (The start timeout has the deadline the stop's had, so no new timer.)
+        assert_eq!(t.gone(), ["spawn main /bin/main (fork)"]);
+        assert_eq!(t.spawned(Role::Main, 102), ["timer off", "job Done"]);
+        assert_eq!(t.service.result(), ServiceResult::Success);
+        // One that is still starting is stopped and started again.
+        let mut t = service("ExecStartPre=/bin/pre\nExecStart=/bin/main\n");
+        t.start();
+        t.spawned(Role::Control, 100);
+        // The start job it had ends canceled (a manager runs one job at a time, so this is only
+        // for a start it gave the service directly).
+        assert_eq!(t.restart(), ["job Canceled", "kill All 15", "kill All 18"]);
+        t.killed(100, 15);
+        t.at(1.0);
+        assert_eq!(t.gone(), ["timer 91", "spawn control /bin/pre"]);
+        assert_eq!(t.service.activations(), 2);
+    }
+
+    #[test]
+    fn a_failed_restart_fails_the_job() {
+        let mut t = service("ExecStart=/bin/main\nExecStartPre=/bin/pre\n");
+        t.start();
+        t.spawned(Role::Control, 99);
+        t.exit(99, 0);
+        t.spawned(Role::Main, 100);
+        t.restart();
+        t.killed(100, 15);
+        t.gone();
+        t.spawned(Role::Control, 101);
+        assert_eq!(t.exit(101, 1), ["kill All 15", "kill All 18"]);
+        assert_eq!(t.gone(), ["timer off", "job Failed"]);
+        assert_eq!(t.state(), "failed");
+    }
+
+    #[test]
+    fn an_abandoned_job_leaves_the_service_to_carry_on() {
+        let mut t = service("Type=notify\nExecStart=/bin/main\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.service.abandon_job();
+        // The start carries on; nothing reports a job any more.
+        assert_eq!(t.notify(100, "READY=1"), ["timer off"]);
+        assert_eq!(t.state(), "running");
+        // An abandoned restart stops the service and doesn't start it again.
+        t.restart();
+        t.service.abandon_job();
+        t.killed(100, 15);
+        assert_eq!(t.gone(), ["timer off"]);
+        assert_eq!(t.state(), "dead");
     }
 }

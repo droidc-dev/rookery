@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use rookery::loader::LoadState;
 use rookery::paths::UserDirs;
-use rookery::service::{KillMode, NotifyAccess, Restart, ServiceConfig, ServiceType};
+use rookery::service::{can_reload, KillMode, NotifyAccess, Restart, ServiceConfig, ServiceType};
 use rookery::specifier::SpecContext;
 use rookery::{time, Loader, Scope, SearchPath, UnitType};
 
-const PROPERTIES: &str = "Type,Restart,RemainAfterExit,NotifyAccess,KillMode,KillSignal,TimeoutStartUSec,RestartUSec,NeedDaemonReload,LoadState";
+const PROPERTIES: &str = "Type,Restart,RemainAfterExit,NotifyAccess,KillMode,KillSignal,TimeoutStartUSec,RestartUSec,NeedDaemonReload,LoadState,CanReload";
 
 #[test]
 fn service_settings_match_the_running_systemd() {
@@ -39,14 +39,15 @@ fn service_settings_match_the_running_systemd() {
         let explicit_timeout = ["TimeoutStartSec", "TimeoutSec"]
             .iter()
             .any(|k| unit.value("Service", k).is_some());
-        ours.push((name, config, explicit_timeout));
+        let reloadable = can_reload(&unit);
+        ours.push((name, config, explicit_timeout, reloadable));
     }
     let mut mismatches = Vec::new();
     let mut compared = 0;
     for chunk in ours.chunks(32) {
-        let theirs = show(chunk.iter().map(|(n, _, _)| n.as_str()));
-        let exec_starts = exec_start_lines(chunk.iter().map(|(n, _, _)| n.as_str()));
-        for ((name, c, explicit_timeout), props) in chunk.iter().zip(theirs) {
+        let theirs = show(chunk.iter().map(|(n, _, _, _)| n.as_str()));
+        let exec_starts = exec_start_lines(chunk.iter().map(|(n, _, _, _)| n.as_str()));
+        for ((name, c, explicit_timeout, reloadable), props) in chunk.iter().zip(theirs) {
             // A file changed since systemd loaded it, or installed after systemd found it missing
             // (the CI runner installs dbus-broker after boot), says nothing about parsing.
             let stale = props.get("NeedDaemonReload").map(String::as_str) == Some("yes")
@@ -72,6 +73,7 @@ fn service_settings_match_the_running_systemd() {
             check("NotifyAccess", access_name(c.notify_access).into());
             check("KillMode", kill_mode_name(c.kill_mode).into());
             check("KillSignal", c.kill_signal.to_string());
+            check("CanReload", if *reloadable { "yes" } else { "no" }.into());
             if *explicit_timeout {
                 let theirs = props
                     .get("TimeoutStartUSec")

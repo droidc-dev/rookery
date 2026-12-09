@@ -60,6 +60,21 @@ const NO_CAPS: &str = "no capabilities under droidc";
 const NO_CGROUPS: &str = "no cgroups under droidc";
 const NO_USERS: &str = "no user switching under droidc";
 const PLANNED: &str = "not implemented yet";
+const NO_ACTIONS: &str = "droidc doesn't reboot, power off or exit on a unit's behalf";
+
+/// A supported setting whose value may still ask for something the stand-in doesn't do: the
+/// reason, if `value` does.
+fn unsupported_value(section: &str, key: &str, value: &str) -> Option<&'static str> {
+    match (section, key) {
+        // `none` is the default and the only action honoured.
+        ("Unit", "JobTimeoutAction" | "StartLimitAction" | "FailureAction" | "SuccessAction")
+            if !value.is_empty() && value != "none" =>
+        {
+            Some(NO_ACTIONS)
+        }
+        _ => None,
+    }
+}
 
 const UNIT_KEYS: &[&str] = &[
     "Description",
@@ -328,7 +343,10 @@ pub fn notices(unit: &LoadedUnit) -> Vec<Notice> {
             continue;
         }
         let reason = match classify(unit.id.ty(), &a.section, &a.key) {
-            Support::Supported => continue,
+            Support::Supported => match unsupported_value(&a.section, &a.key, &a.value) {
+                Some(reason) => reason,
+                None => continue,
+            },
             // An empty assignment only resets; there is nothing to ignore.
             _ if a.value.is_empty() => continue,
             Support::Planned => PLANNED,
@@ -439,6 +457,26 @@ mod tests {
                 "a.service: ignoring ProtectSystem=strict (no mount namespaces under droidc)",
                 "a.service: ignoring MemoryMax=1G (no cgroups under droidc)",
                 "a.service: ignoring Frobnicate=yes (not recognised by droidc)",
+            ]
+        );
+    }
+
+    #[test]
+    fn actions_other_than_none_get_a_notice() {
+        let t = TempDir::new();
+        t.write(
+            "u/a.service",
+            "[Unit]\nJobTimeoutSec=30min\nJobTimeoutAction=reboot-force\nStartLimitAction=none\nFailureAction=\nSuccessAction=exit\n[Service]\nExecStart=/x\n",
+        );
+        let u = Loader::new(SearchPath::from_dirs([t.path().join("u")]))
+            .load_str("a.service")
+            .unwrap();
+        let lines: Vec<String> = notices(&u).iter().map(|n| n.to_string()).collect();
+        assert_eq!(
+            lines,
+            vec![
+                "a.service: ignoring JobTimeoutAction=reboot-force (droidc doesn't reboot, power off or exit on a unit's behalf)",
+                "a.service: ignoring SuccessAction=exit (droidc doesn't reboot, power off or exit on a unit's behalf)",
             ]
         );
     }
