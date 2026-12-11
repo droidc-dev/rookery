@@ -224,14 +224,23 @@ jobs:
           done < crashed.txt
           [ -s crashed.txt ] || echo "No fuzz crashes" >> "$GITHUB_STEP_SUMMARY"
       - name: Missed mutants
-        # A skipped mutants job (no workspace yet) says nothing about missed mutants, so it must not
-        # close the tracking issue either.
-        if: env.MUTANTS_RESULT != 'skipped'
+        # A failed or skipped matrix cannot tell us how many mutants were missed.
+        if: env.MUTANTS_RESULT == 'success'
         run: |
-          # One tracking issue holds the latest list; it is rewritten each night and closed when empty.
+          set -euo pipefail
+          reports=()
+          for shard in 0 1 2 3; do
+            report="mutants/mutants-shard-$shard/missed.txt"
+            if [ ! -f "$report" ]; then
+              echo "::warning::Missing missed-mutants report for shard $shard"
+              echo "Missing missed-mutants report for shard $shard. The tracking issue was not updated." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            reports+=("$report")
+          done
+          # One tracking issue holds the latest complete list and is closed when that list is empty.
           title="Nightly mutation testing: missed mutants"
-          # shellcheck disable=SC2094 # reads mutants/*/missed.txt, writes ./missed.txt
-          find mutants -name missed.txt -exec cat {} + 2>/dev/null | sort -u > missed.txt || true
+          sort -u -- "${reports[@]}" > missed.txt
           n=$(wc -l < missed.txt)
           num=$(gh issue list -R "$REPO" --state open --label nightly --search "\"$title\" in:title" \
             --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -1)
