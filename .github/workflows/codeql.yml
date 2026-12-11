@@ -1,0 +1,62 @@
+name: codeql
+
+# CodeQL code scanning for the Rust workspace and the workflows themselves. Findings go to the
+# repository's Security tab and as annotations on the PR; nothing here fails a job, so it is
+# report-only until the ruleset is told to require code scanning results.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+  schedule:
+    - cron: "41 6 * * 1" # weekly, so new queries run against main even when nothing changes
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write # upload the SARIF results
+    strategy:
+      fail-fast: false
+      matrix:
+        # Rust and Actions are both analysed from source, without a build.
+        language: [rust, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # CodeQL fails a language with no source files, and there is no Rust here until the crate is
+      # extracted from droidc (droidc-dev/rookery#25); until then the rust leg passes without analysing.
+      - name: Is there source to analyse?
+        id: source
+        env:
+          LANGUAGE: ${{ matrix.language }}
+          HAS_RUST: ${{ hashFiles('**/*.rs') != '' }}
+        run: |
+          if [ "$LANGUAGE" = rust ] && [ "$HAS_RUST" != true ]; then
+            echo "analyse=false" >> "$GITHUB_OUTPUT"
+            echo "No Rust source yet; nothing to analyse." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "analyse=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        if: steps.source.outputs.analyse == 'true'
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          queries: security-and-quality
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        if: steps.source.outputs.analyse == 'true'
+        with:
+          category: /language:${{ matrix.language }}

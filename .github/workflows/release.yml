@@ -1,0 +1,176 @@
+name: Release
+
+# Tags and releases main with semantic-release once main's CI run is green, as droidc does.
+# The version comes from Conventional Commit PR titles (squash merges) and lives only in the tag:
+# nothing is committed back to main, and the build stamps it into the root Cargo.toml's
+# [workspace.package] version (which the rookery crate inherits) before compiling. Until the repo
+# variable RELEASE_ENABLED is "true", this only reports the version it would release (a dry run) and
+# creates nothing.
+#
+# Release assets: a static musl build of each of the workspace's binaries for x86_64 and aarch64,
+# with SHA256SUMS and build provenance. While rookery is only a library there are no binaries, so a
+# release is the tag and its notes alone. The crate is not published to crates.io (publish = false).
+
+on:
+  # Safe here: only push runs on this repo's own main are acted on (see the release job's if),
+  # so no fork or PR code is ever checked out with write access.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  release:
+    name: Tag and draft the release (semantic-release)
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    environment: release
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    env:
+      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      DRY_RUN: ${{ vars.RELEASE_ENABLED != 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Put the tested commit on main
+        # semantic-release releases the checked-out branch, and skips if main has moved on since.
+        run: git checkout -B main "$SHA"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - run: npm ci --prefix .github/release --ignore-scripts --no-audit --no-fund
+      - name: Run semantic-release
+        id: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! git describe --tags --match 'v[0-9]*' --abbrev=0 >/dev/null 2>&1; then
+            echo "::warning::no v* tag yet, so semantic-release would start at 1.0.0. Tag the starting point (v0.1.0) first."
+            echo "No \`v*\` tag yet: tag the starting point (v0.1.0) before the first release." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          args=()
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          rm -f .release-version
+          .github/release/node_modules/.bin/semantic-release "${args[@]}"
+          if [ -s .release-version ]; then
+            v=$(cat .release-version)
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "Dry run: the next release would be **v$v**. Set the repo variable \`RELEASE_ENABLED\` to \`true\` to publish." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Tagged **v$v** and drafted its release." >> "$GITHUB_STEP_SUMMARY"
+              echo "version=$v" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "No feat, fix or perf commits since the last tag, so no release." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  musl:
+    name: Build static musl binaries (${{ matrix.arch }})
+    needs: release
+    if: needs.release.outputs.version != ''
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: v${{ needs.release.outputs.version }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+      - run: pip install --break-system-packages ziglang==0.13.0 cargo-zigbuild
+      - name: Build
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ ! -f Cargo.toml ]; then
+            echo "No Cargo workspace at v$VERSION, so no binaries." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # The version lives in the root Cargo.toml's [workspace.package]; the crates inherit it.
+          sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml
+          grep -m1 '^version' Cargo.toml | grep -F "\"$VERSION\""
+          cargo zigbuild --release --target "$ARCH-unknown-linux-musl" --workspace
+          bash .github/scripts/bins.sh > bins.txt
+          if [ ! -s bins.txt ]; then
+            echo "No binary targets at v$VERSION: the release has no $ARCH assets." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          while read -r bin; do
+            f=target/$ARCH-unknown-linux-musl/release/$bin
+            file "$f" | grep -Eq 'statically linked|static-pie linked'
+            cp "$f" "dist/$bin-$ARCH-linux-musl"
+          done < bins.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-musl-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: ignore
+
+  publish:
+    name: Attach assets and publish the release
+    needs: [release, musl]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: v${{ needs.release.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - run: mkdir -p dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        id: assets
+        working-directory: dist
+        run: |
+          if [ -z "$(ls -A)" ]; then
+            echo "any=false" >> "$GITHUB_OUTPUT"
+            echo "No binaries to attach to $TAG." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          sha256sum -- * | tee SHA256SUMS
+          echo "any=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        if: steps.assets.outputs.any == 'true'
+        with:
+          subject-path: dist/*
+      - name: Upload and publish
+        env:
+          ANY: ${{ steps.assets.outputs.any }}
+        run: |
+          if [ "$ANY" = true ]; then gh release upload "$TAG" dist/* --clobber; fi
+          gh release edit "$TAG" --draft=false --latest

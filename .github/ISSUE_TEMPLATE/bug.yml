@@ -1,0 +1,53 @@
+name: Bug report
+description: rookery does something wrong, or differently from systemd where it shouldn't
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. For a security problem, don't file an issue: use a private advisory
+        (see SECURITY.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What rookery did, with the error or log output.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: What should have happened instead. If systemd behaves differently, say how.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: Steps, and the unit files, drop-ins or other input involved.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The rookery release or commit (and the droidc version, if you ran it through droidc).
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Where it ran
+      multiple: true
+      options:
+        - Linux x86_64
+        - Linux aarch64
+        - Android (through droidc / Selkie)
+        - Other (say below)
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Distribution or image, Android version and device, systemd version to compare with.

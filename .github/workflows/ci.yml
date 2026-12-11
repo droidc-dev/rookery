@@ -1,0 +1,285 @@
+name: ci
+# release.yml starts from this workflow's runs on main by name (workflow_run: workflows: [ci]), so
+# keep the name.
+on:
+  # PR branches are tested by pull_request, and queue branches by merge_group, so a push only
+  # needs its own run on main.
+  push:
+    branches: [main]
+  pull_request:
+  # The merge queue tests each batch on a temporary gh-readonly-queue/main/* branch before it lands,
+  # so the checks a ruleset requires must run here too or the queue never moves.
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # Only a PR's superseded runs are cancelled: main's runs gate releases, and queue runs gate merges.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Until the crate is extracted from droidc (droidc-dev/rookery#25) there is no Cargo workspace, so
+# `detect` reports cargo=false and every Rust job is skipped. `CI result` at the end is the one check
+# a ruleset should require: it passes when every job passed or was skipped, and fails otherwise.
+# (A matrix job skipped by `if:` never reports its expanded names, such as "Test (x86_64)", so those
+# can't be required directly.)
+jobs:
+  detect:
+    name: Detect the Cargo workspace
+    runs-on: ubuntu-latest
+    outputs:
+      cargo: ${{ steps.detect.outputs.cargo }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: detect
+        run: |
+          if [ -f Cargo.toml ]; then
+            echo "cargo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "cargo=false" >> "$GITHUB_OUTPUT"
+            echo "No Cargo.toml yet, so the Rust jobs are skipped (see droidc-dev/rookery#25)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  fmt:
+    name: Format (rustfmt)
+    needs: detect
+    if: needs.detect.outputs.cargo == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    name: Clippy (deny warnings)
+    needs: detect
+    if: needs.detect.outputs.cargo == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: Test (${{ matrix.arch }})
+    needs: detect
+    if: needs.detect.outputs.cargo == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: test-${{ matrix.arch }}
+      # The host_units and host_services tests compare the loader against the runner's own systemd
+      # (`systemctl show`, `busctl`), which the GitHub Ubuntu images have.
+      - run: cargo test --workspace
+
+  msrv:
+    name: MSRV (1.85)
+    needs: detect
+    if: needs.detect.outputs.cargo == 'true'
+    runs-on: ubuntu-latest
+    env:
+      MSRV: "1.85"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.85"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: msrv
+      - name: The packages declare this MSRV
+        run: |
+          set -euo pipefail
+          # Keep MSRV above (and the job name) equal to the workspace's rust-version. A crate that
+          # doesn't set rust-version (or rust-version.workspace = true) gets a warning, one that sets
+          # a different one an error.
+          cargo metadata --no-deps --format-version 1 > metadata.json
+          unset_=$(jq -r '.packages[] | select(.rust_version == null) | .name' metadata.json)
+          bad=$(jq -r --arg msrv "$MSRV" '.packages[] | select(.rust_version != null and .rust_version != $msrv) | "\(.name): \(.rust_version)"' metadata.json)
+          if [ -n "$unset_" ]; then
+            echo "::warning::no rust-version (add rust-version.workspace = true): $(echo "$unset_" | tr '\n' ' ')"
+          fi
+          if [ -n "$bad" ]; then
+            echo "::error::rust-version differs from the MSRV job's $MSRV: $(echo "$bad" | tr '\n' ' ')"
+            exit 1
+          fi
+      - run: cargo +1.85 check --workspace --all-targets
+
+  musl:
+    name: Static musl build (${{ matrix.arch }})
+    needs: detect
+    if: needs.detect.outputs.cargo == 'true'
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: musl-${{ matrix.arch }}
+      # As in droidc: zig cc is the C compiler for any crate that builds C, with no musl-gcc package,
+      # and the same recipe on both architectures.
+      - run: pip install --break-system-packages ziglang==0.13.0 cargo-zigbuild
+      - run: cargo zigbuild --release --target "$ARCH-unknown-linux-musl" --workspace
+      - name: Check the binaries are static
+        run: |
+          mkdir -p dist
+          bash .github/scripts/bins.sh > bins.txt
+          if [ ! -s bins.txt ]; then
+            echo "No binary targets yet: the library built for $ARCH-unknown-linux-musl." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          while read -r bin; do
+            f=target/$ARCH-unknown-linux-musl/release/$bin
+            file "$f"
+            file "$f" | grep -Eq 'statically linked|static-pie linked'
+            cp "$f" "dist/$bin-$ARCH-linux-musl"
+          done < bins.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rookery-${{ matrix.arch }}-linux-musl
+          path: dist/
+          if-no-files-found: ignore
+
+  # Bionic builds with the NDK, as droidc builds its Android binary (NDK r27c, API 26). Android's app
+  # seccomp filter has no legacy syscalls on x86_64, so this is the build that runs there, not musl.
+  android:
+    name: Android cross-compile (aarch64, x86_64)
+    needs: detect
+    if: needs.detect.outputs.cargo == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: android
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+        id: ndk
+        with:
+          ndk-version: r27c
+      - run: cargo install cargo-ndk --locked
+      - name: Build both ABIs
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: cargo ndk -t arm64-v8a -t x86_64 --platform 26 build --release --workspace
+      - name: Check the binaries
+        run: |
+          mkdir -p dist
+          bash .github/scripts/bins.sh > bins.txt
+          if [ ! -s bins.txt ]; then
+            echo "No binary targets yet: the library built for aarch64-linux-android and x86_64-linux-android." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          while read -r bin; do
+            for t in aarch64 x86_64; do
+              f=target/$t-linux-android/release/$bin
+              file "$f"; file "$f" | grep -q 'linker64'
+              cp "$f" "dist/$bin-$t-linux-android"
+            done
+          done < bins.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rookery-linux-android
+          path: dist/
+          if-no-files-found: ignore
+
+  deny:
+    name: cargo-deny (${{ matrix.check }})
+    needs: detect
+    if: needs.detect.outputs.cargo == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Licenses, bans and sources only change with this repository's own Cargo.lock, so they
+        # fail the job. A new RustSec advisory can appear on any day without a change here, so
+        # advisories are report-only: a warning and the job summary, not a red queue.
+        check: [advisories, "bans licenses sources"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-deny
+      - name: cargo deny check ${{ matrix.check }}
+        env:
+          CHECKS: ${{ matrix.check }}
+        run: |
+          status=0
+          # shellcheck disable=SC2086 # CHECKS is a word list on purpose
+          cargo deny --color always check $CHECKS 2> deny.log || status=$?
+          cat deny.log
+          {
+            echo "### cargo deny check $CHECKS"
+            echo
+            grep -E '^(error|warning)\[' deny.log | sort | uniq -c | sort -rn || echo "no findings"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -ne 0 ]; then
+            if [ "$CHECKS" = advisories ]; then
+              echo "::warning::cargo deny check advisories found problems (report-only)"
+            else
+              exit "$status"
+            fi
+          fi
+
+  ci-ok:
+    name: CI result
+    needs: [detect, fmt, clippy, test, msrv, musl, android, deny]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every job passed or was skipped
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "$RESULTS"
+          if echo "$RESULTS" | jq -e 'any(.[]; . == "failure" or . == "cancelled")' > /dev/null; then
+            echo "::error::a CI job failed or was cancelled"
+            exit 1
+          fi

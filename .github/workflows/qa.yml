@@ -1,0 +1,75 @@
+name: qa
+
+# Quality gates beside ci.yml that don't need the Rust workspace: the PR title (Conventional
+# Commits, which semantic-release reads from squash merges) and the workflow lint (actionlint,
+# zizmor), as in droidc.
+#
+# Report-only for now: every check writes its findings to the job summary and as warnings, and the
+# job stays green. Set ENFORCE to "true" to make a check fail its job once it is ready to become
+# required.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+  push:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  ENFORCE: "false"
+
+jobs:
+  pr-title:
+    name: PR title follows Conventional Commits
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          # Squash merges use the PR title as the commit, and semantic-release reads those commits.
+          # type(optional scope)!: description  -- https://www.conventionalcommits.org/en/v1.0.0/
+          re='^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([a-z0-9._/-]+\))?!?: .+'
+          if [[ "$TITLE" =~ $re ]]; then
+            echo "PR title is a Conventional Commit: $TITLE" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          msg="PR title is not a Conventional Commit (e.g. 'feat(loader): read drop-in directories'): $TITLE"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$ENFORCE" = true ]; then echo "::error::$msg"; exit 1; fi
+          echo "::warning::$msg"
+
+  workflows:
+    name: Workflow lint (actionlint, zizmor)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: zizmor,shellcheck
+      - name: actionlint
+        run: |
+          status=0
+          docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color || status=$?
+          if [ "$status" -ne 0 ]; then
+            if [ "$ENFORCE" = true ]; then exit "$status"; fi
+            echo "::warning::actionlint found problems (report-only)"
+          fi
+      - name: zizmor
+        run: |
+          status=0
+          zizmor --offline --format=github .github/workflows || status=$?
+          if [ "$status" -ne 0 ]; then
+            if [ "$ENFORCE" = true ]; then exit "$status"; fi
+            echo "::warning::zizmor found problems (report-only)"
+          fi
