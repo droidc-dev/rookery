@@ -17,17 +17,16 @@ systemd. A `systemd1` D-Bus server (`rookery-dbus`) and a manager binary are pla
 
 ## Status
 
-rookery is being moved out of [droidc](https://github.com/droidc-dev/droidc), the engine that runs
-bootc images on Android, into this repository (tracking issue #30). The crate itself arrives with
-the history-preserving extraction (#25); until then this repository holds the CI, release and
-contribution scaffolding only.
+rookery was moved out of [droidc](https://github.com/droidc-dev/droidc), the engine that runs
+bootc images on Android, into this repository (tracking issue #30). The crate now lives here in
+`crates/rookery`, with its history from droidc (#25).
 
 It is **not yet wired into droidc** from here: droidc still builds its own in-tree copy of the
-crate, and switches to this repository as a pinned dependency later (#28).
+crate, and switches to this repository as a pinned dependency later (Migration 5, #28).
 
 ## Building and testing
 
-Once the crate is here (#25), from the repository root:
+From the repository root:
 
 ```sh
 cargo build --workspace
