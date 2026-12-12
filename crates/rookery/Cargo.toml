@@ -4,6 +4,8 @@ description = "droidc's systemd stand-in: unit loading for a service manager tha
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 publish = false
 
 [dependencies]
