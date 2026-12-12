@@ -1,0 +1,13 @@
+[package]
+name = "rookery"
+description = "droidc's systemd stand-in: unit loading for a service manager that runs without cgroups or namespaces"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# The notify socket: credentials and descriptors passed with datagrams (std has neither); the
+# spawner and process tracking: setsid, NoNewPrivileges, the subreaper, waitpid, signals and pidfds;
+# the runner's poll.
+rustix = { version = "1", features = ["event", "net", "process", "thread"] }
