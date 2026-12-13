@@ -1,0 +1,25 @@
+checkpoint 1
+job binder.service start done
+job limited.service start done
+order 1 limited.service start
+state binder.service active running success 0
+state hook.service inactive dead success 0
+state limited.service active running success 0
+checkpoint 2
+job binder.service restart done
+job hook.service start done
+job limited.service restart done
+order 2 hook.service run
+order 3 limited.service start
+state binder.service active running success 0
+state hook.service inactive dead success 0
+state limited.service active running success 0
+checkpoint 3
+job binder.service restart done
+job binder.service stop done
+job hook.service start done
+job limited.service restart failed
+order 4 hook.service run
+state binder.service inactive dead success 0
+state hook.service inactive dead success 0
+state limited.service failed failed start-limit-hit 0

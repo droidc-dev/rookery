@@ -359,9 +359,10 @@ struct Change {
     /// It entered `failed` from any other state, `inactive` included (a start refused by the
     /// start limit), or passed through it on an automatic restart: what `OnFailure=` reacts to.
     entered_failed: bool,
-    /// It went down only in passing, on the way straight back up under a restart job (or a start
-    /// job that waited for it to stop): `BindsTo=` doesn't react, as the job that brings it back
-    /// is still there in systemd when it would. (`Upholds=` finds it up again by then.)
+    /// A target or other unit that runs nothing went down only in passing, under a restart job
+    /// that has already ended when this is reacted to: `BindsTo=` doesn't react, as the job that
+    /// brings it back is still there in systemd when it would. (`Upholds=` finds it up again by
+    /// then.) A service's restart job is still running then, which spares what is bound to it.
     returning: bool,
 }
 
@@ -1438,7 +1439,8 @@ impl Executor {
         let (state, sub) = (s.active_state(), s.state());
         // A restart, or a start that waited for the service to stop, went down on the way from
         // stopping to starting: other units react to that as to any stop, and to what follows
-        // as a change from there.
+        // as a change from there. `BindsTo=` spares what is bound to it while its job is still
+        // there to bring it back, not once a start the start limit refused has ended it.
         let passed = s.take_passed_down();
         if let Some(down) = passed {
             self.changes.push_back(Change {
@@ -1446,7 +1448,7 @@ impl Executor {
                 went_down: Some(down),
                 came_up: false,
                 entered_failed: down == ActiveState::Failed,
-                returning: true,
+                returning: false,
             });
         }
         let was = passed.unwrap_or(was);
@@ -3263,6 +3265,50 @@ mod tests {
         let s = t.ex.service(&n("a.service")).unwrap();
         assert_eq!(s.result().as_str(), "success");
         assert_eq!(t.state("a.service"), "active");
+    }
+
+    /// A restart whose start the start limit refuses: the service passes through inactive (or
+    /// failed, its stop failing) and then fails, and with no job left to bring it back, what is
+    /// bound to it is stopped (`tests/differential/restart-refused.case`).
+    #[test]
+    fn a_refused_restart_stops_what_is_bound_to_the_unit() {
+        for (stop_code, hook) in [(0, "ok.target"), (1, "fail.target")] {
+            let mut t = units(&[
+                (
+                    "a.service",
+                    "StartLimitBurst=1\nOnSuccess=ok.target\nOnFailure=fail.target\n\
+                     [Service]\nExecStart=/bin/a\nExecStop=/bin/stop\n",
+                ),
+                ("ok.target", ""),
+                ("fail.target", ""),
+                (
+                    "b.service",
+                    "BindsTo=a.service\n[Service]\nExecStart=/bin/b\n",
+                ),
+            ]);
+            run_simple(&mut t, "a.service", 10);
+            run_simple(&mut t, "b.service", 20);
+            t.request("a.service", JobType::Restart);
+            // b is restarted with it (a try-restart), and is up again first.
+            t.exit("b.service", 20, 0);
+            t.spawned("b.service", Role::Main, 21);
+            assert_eq!(t.state("b.service"), "active");
+            t.spawned("a.service", Role::Control, 11);
+            t.exit("a.service", 11, stop_code);
+            let effects = t.exit("a.service", 10, 0);
+            assert!(
+                effects.contains(&"a.service restart failed".to_string()),
+                "{effects:?}"
+            );
+            assert_eq!(t.state("a.service"), "failed");
+            assert_eq!(t.state(hook), "active", "{stop_code}");
+            assert!(
+                logs(&effects)
+                    .iter()
+                    .any(|l| l.starts_with("b.service: stopping: a.service, which it is bound to")),
+                "{effects:?}"
+            );
+        }
     }
 
     /// A start job that waits for a service stopping on its own: the service goes down in

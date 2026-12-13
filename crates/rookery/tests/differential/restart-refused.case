@@ -1,0 +1,39 @@
+# A restart whose start the start limit refuses (#36): limited.service passes through inactive,
+# starting its OnSuccess= unit, and then fails; binder.service, bound to it without ordering, is
+# restarted with it and then stopped, since nothing brings limited.service back.
+--- limited.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=2
+OnSuccess=hook.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'sleep 0.2; echo "%n start" >> @LOG@'
+ExecStart=/bin/sleep 300
+--- binder.service
+[Unit]
+DefaultDependencies=no
+BindsTo=limited.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sleep 300
+--- hook.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- script
+start binder.service
+settle
+checkpoint
+restart limited.service
+settle
+checkpoint
+restart limited.service
+settle
+checkpoint
