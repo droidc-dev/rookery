@@ -18,6 +18,18 @@ use rookery::specifier::SpecContext;
 use rookery::track::become_subreaper;
 use rookery::{Loader, UnitName};
 
+/// The manager's environment block for the tests. The engine's default `$PATH` is systemd's
+/// (`/usr/bin` and friends), which holds none of Android's tools (`sleep`, `touch`, `cut` are in
+/// `/system/bin`), so on Android the tests give the manager a `$PATH` of its own (what a platform's
+/// `DefaultEnvironment=` would set); elsewhere the block stays empty and the default applies.
+fn manager_environment() -> Vec<(String, String)> {
+    if cfg!(target_os = "android") {
+        vec![("PATH".into(), "/system/bin:/system/xbin".into())]
+    } else {
+        Vec::new()
+    }
+}
+
 fn n(s: &str) -> UnitName {
     UnitName::parse(s).unwrap()
 }
@@ -134,7 +146,7 @@ fn running_a_target() {
     let graph = DependencyGraph::load(&loader, &n("boot.target"), Scope::System);
     let config = RunnerConfig {
         scope: Scope::System,
-        manager_environment: Vec::new(),
+        manager_environment: manager_environment(),
         process_environment: Vec::new(),
         home: None,
         shell: None,
