@@ -1,0 +1,20 @@
+# Restart=on-failure: two failing runs, then one that stays up. NRestarts counts the automatic
+# restarts.
+--- flaky.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=10
+
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=100ms
+ExecStart=/bin/sh -c 'n=$$(cat @DIR@/count 2>/dev/null || echo 0); n=$$((n + 1)); echo $$n > @DIR@/count; echo "%n run $$n" >> @LOG@; [ $$n -ge 3 ] && exec sleep 300; exit 1'
+--- script
+start flaky.service
+sleep 2000
+checkpoint
+stop flaky.service
+settle
+checkpoint

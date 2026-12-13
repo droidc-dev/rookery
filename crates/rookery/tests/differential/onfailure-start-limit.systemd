@@ -1,0 +1,19 @@
+checkpoint 1
+job once.service start done
+order 1 once.service run
+order 2 once.service run
+order 3 once.service run
+state handler.service inactive dead success 0
+state keep.service inactive dead success 0
+state once.service inactive dead success 0
+checkpoint 2
+job handler.service start done
+job keep.service restart done
+job keep.service restart failed
+job keep.service start done
+order 4 keep.service run
+order 5 keep.service run
+order 6 handler.service run
+state handler.service inactive dead success 0
+state keep.service failed failed start-limit-hit 0
+state once.service inactive dead success 0

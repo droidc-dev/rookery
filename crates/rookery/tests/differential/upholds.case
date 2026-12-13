@@ -1,0 +1,27 @@
+# Upholds= starts a service again each time it exits while the upholding unit is active, until its
+# start limit stops it (#34).
+--- keeper.service
+[Unit]
+DefaultDependencies=no
+Upholds=flapper.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+--- flapper.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- script
+start keeper.service
+sleep 2000
+checkpoint
+stop keeper.service
+settle
+checkpoint

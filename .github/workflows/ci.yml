@@ -100,6 +100,31 @@ jobs:
       # (`systemctl show`, `busctl`), which the GitHub Ubuntu images have.
       - run: cargo test --workspace
 
+  # The differential cases (crates/rookery/tests/differential.rs) under real systemd, in a throwaway
+  # container: checks that systemd still produces the recorded traces `test` compares rookery with.
+  # Not in `CI result`'s needs yet: it builds a Fedora image and boots systemd in it, so it reports
+  # without gating until it has proved stable.
+  differential:
+    name: Differential (real systemd)
+    timeout-minutes: 20
+    needs: detect
+    if: needs.detect.outputs.cargo == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: differential
+      - name: Build the systemd image
+        run: podman build -t localhost/rookery-differential-systemd crates/rookery/tests/differential
+      - name: Run the cases under systemd
+        env:
+          ROOKERY_DIFF_SYSTEMD: "1"
+        run: cargo test -p rookery --test differential systemd_matches_recording -- --nocapture
+
   msrv:
     name: MSRV (1.85)
     needs: detect

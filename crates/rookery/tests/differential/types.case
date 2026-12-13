@@ -1,0 +1,62 @@
+# Each service type, started through a target, then stopped. once.service is ordered after
+# keep.service only so their log lines come in one order.
+--- once.service
+[Unit]
+DefaultDependencies=no
+After=keep.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- keep.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'echo "%n stop" >> @LOG@'
+--- simple.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=simple
+ExecStart=/bin/sleep 300
+--- exec.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=exec
+ExecStart=/bin/sleep 300
+--- forking.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+PIDFile=@DIR@/forking.pid
+ExecStart=/bin/sh -c 'sleep 300 & echo $! > @DIR@/forking.pid'
+--- fails.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'exit 3'
+--- all.target
+[Unit]
+DefaultDependencies=no
+Wants=once.service keep.service simple.service exec.service forking.service fails.service
+--- script
+start all.target
+settle
+checkpoint
+stop keep.service
+stop simple.service
+stop exec.service
+stop forking.service
+settle
+checkpoint

@@ -1,0 +1,21 @@
+# Restart=always on a process that exits at once runs into StartLimitBurst=; reset-failed clears
+# the counter, so the next start gets the full burst again.
+--- crash.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=3
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=100ms
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@; exit 1'
+--- script
+start crash.service
+sleep 2000
+checkpoint
+reset-failed crash.service
+start crash.service
+sleep 2000
+checkpoint
