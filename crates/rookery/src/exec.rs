@@ -680,7 +680,9 @@ fn reserve(range: std::ops::Range<i32>) -> io::Result<Vec<OwnedFd>> {
 }
 
 impl Inherit {
-    fn new(plan: &ExecPlan, fds: &[BorrowedFd<'_>]) -> io::Result<Inherit> {
+    /// The variables that hold the child's pid: `$LISTEN_PID` with descriptors to pass on,
+    /// `$WATCHDOG_PID` with `$WATCHDOG_USEC`.
+    fn pid_vars(plan: &ExecPlan, fds: &[BorrowedFd<'_>]) -> Vec<&'static str> {
         let mut names = Vec::new();
         if !fds.is_empty() {
             names.push(LISTEN_PID);
@@ -688,6 +690,14 @@ impl Inherit {
         if plan.environment.iter().any(|(k, _)| k == "WATCHDOG_USEC") {
             names.push(WATCHDOG_PID);
         }
+        names
+    }
+
+    fn new(
+        plan: &ExecPlan,
+        fds: &[BorrowedFd<'_>],
+        names: Vec<&'static str>,
+    ) -> io::Result<Inherit> {
         let mut env = Vec::new();
         for (k, v) in plan
             .environment
@@ -797,13 +807,13 @@ pub fn spawn_with_fds(plan: &ExecPlan, fds: &[BorrowedFd<'_>]) -> io::Result<u32
     // of them (the child would then write the error into a service's descriptor).
     let mut reserved = Vec::new();
     let mut inherit = None;
-    let watchdog = plan.environment.iter().any(|(k, _)| k == "WATCHDOG_USEC");
-    if fds.is_empty() && !watchdog {
+    let pid_vars = Inherit::pid_vars(plan, fds);
+    if pid_vars.is_empty() {
         cmd.env_clear()
             .envs(plan.environment.iter().map(|(k, v)| (k, v)));
     } else {
         reserved = reserve(3..scratch_base(fds.len()))?;
-        inherit = Some(Inherit::new(plan, fds)?);
+        inherit = Some(Inherit::new(plan, fds, pid_vars)?);
     }
     let no_new_privileges = plan.no_new_privileges;
     // SAFETY: the closure runs in the child between fork and exec, where only async-signal-safe
@@ -1305,6 +1315,24 @@ mod tests {
             }
             assert_eq!(*words.last().unwrap(), "yes");
         }
+    }
+
+    #[test]
+    fn no_pid_variable_is_set_for_a_service_with_neither_descriptors_nor_a_watchdog() {
+        let t = TempDir::new();
+        let out = t.path().join("out");
+        let mut cx = ctx();
+        if cfg!(target_os = "android") {
+            cx.manager_environment = pairs(&[("PATH", "/system/bin:/system/xbin")]);
+        }
+        let c = config(&format!(
+            "StandardOutput=file:{}\nEnvironment=WATCHDOG_PID=mine\nExecStart=/bin/sh -c 'echo \"${{LISTEN_PID-unset}} $WATCHDOG_PID ${{WATCHDOG_USEC-unset}}\"'\n",
+            out.display()
+        ));
+        let p = plan(&c, &c.exec_start[0], &cx).unwrap();
+        assert_eq!(wait(spawn(&p).unwrap()).exit_status(), Some(0));
+        // What `Environment=` said is left alone.
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "unset mine unset\n");
     }
 
     /// A file holding `text`, open for reading and writing.
