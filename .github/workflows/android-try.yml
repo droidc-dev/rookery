@@ -43,6 +43,7 @@ jobs:
           cargo ndk -t x86_64 --platform 26 build --workspace --tests
           # cargo-ndk (v4) has its own `test` that is not `cargo test --no-run`, so build with --tests, and
           # so take the test executables from deps/: every ELF file without an extension.
+          find target -maxdepth 3 -type d | head -30
           find target/x86_64-linux-android/debug/deps -maxdepth 1 -type f ! -name '*.*' -print0 \
             | xargs -0 file | grep -F 'ELF 64-bit' | cut -d: -f1 | sort -u > test-bins.txt
           echo "Test binaries:"; cat test-bins.txt
