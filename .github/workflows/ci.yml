@@ -106,6 +106,7 @@ jobs:
   # without gating until it has proved stable.
   differential:
     name: Differential (real systemd)
+    timeout-minutes: 20
     needs: detect
     if: needs.detect.outputs.cargo == 'true'
     runs-on: ubuntu-latest
