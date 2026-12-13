@@ -1,0 +1,40 @@
+# A restart is a stop until its stop is done (#2): restarting b.service, which r.service
+# Requires= and is ordered after, stops r.service, then b.service, then starts b.service, then
+# r.service, as systemd's job_compare() orders a restart like a stop until it turns into a start.
+# try-restart and reload-or-restart (b.service can't reload, so a restart) do the same.
+--- b.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- r.service
+[Unit]
+DefaultDependencies=no
+Requires=b.service
+After=b.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- script
+start r.service
+settle
+checkpoint
+restart b.service
+settle
+checkpoint
+try-restart b.service
+settle
+checkpoint
+reload-or-restart b.service
+settle
+checkpoint
+restart r.service
+settle
+checkpoint

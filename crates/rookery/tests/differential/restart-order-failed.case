@@ -1,0 +1,40 @@
+# A restart whose start half fails (#2): r.service, which requires b.service and is ordered after
+# it, is stopped first, and its restart ends dependency when b.service's start fails; r.service is
+# left down.
+--- b.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/sh -c 'test ! -e @DIR@/fail'
+ExecStart=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- r.service
+[Unit]
+DefaultDependencies=no
+Requires=b.service
+After=b.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- fail.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/bin/touch @DIR@/fail
+--- script
+start r.service
+settle
+checkpoint
+start fail.service
+settle
+restart b.service
+settle
+checkpoint

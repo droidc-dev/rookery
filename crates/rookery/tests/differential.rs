@@ -5,7 +5,9 @@
 //! start with `--- <unit name>` and `--- script`. In the units `@LOG@` is a file the commands append
 //! to (`echo "%n start" >> @LOG@`) and `@DIR@` a scratch directory. The script's commands:
 //!
-//! - `start U`, `stop U`, `restart U`, `reload U`: the job, waited for as `systemctl` waits for it;
+//! - `start U`, `stop U`, `restart U`, `try-restart U`, `reload U`, `reload-or-restart U`: the
+//!   job, waited for as `systemctl` waits for it;
+//! - `no-block <job> U`: one of those jobs, queued without waiting for it (`systemctl --no-block`);
 //! - `reset-failed U`;
 //! - `settle`: until no job is queued, then 300ms more;
 //! - `sleep <ms>`;
@@ -77,7 +79,8 @@ fn cases_dir() -> PathBuf {
 
 #[derive(Clone, Debug)]
 enum Cmd {
-    Job(JobType, String),
+    /// The job, and whether to wait for it.
+    Job(JobType, String, bool),
     ResetFailed(String),
     Settle,
     Sleep(Duration),
@@ -139,11 +142,26 @@ fn parse_script(case: &str, body: &str) -> Vec<Cmd> {
             continue;
         }
         let words: Vec<&str> = line.split_whitespace().collect();
+        let job = |ty: &str| match ty {
+            "start" => Some(JobType::Start),
+            "stop" => Some(JobType::Stop),
+            "restart" => Some(JobType::Restart),
+            "try-restart" => Some(JobType::TryRestart),
+            "reload" => Some(JobType::Reload),
+            "reload-or-restart" => Some(JobType::ReloadOrRestart),
+            _ => None,
+        };
+        let (block, rest) = match words.as_slice() {
+            ["no-block", rest @ ..] => (false, rest),
+            rest => (true, rest),
+        };
+        if let [ty, u] = rest {
+            if let Some(ty) = job(ty) {
+                out.push(Cmd::Job(ty, (*u).to_string(), block));
+                continue;
+            }
+        }
         let cmd = match words.as_slice() {
-            ["start", u] => Cmd::Job(JobType::Start, (*u).to_string()),
-            ["stop", u] => Cmd::Job(JobType::Stop, (*u).to_string()),
-            ["restart", u] => Cmd::Job(JobType::Restart, (*u).to_string()),
-            ["reload", u] => Cmd::Job(JobType::Reload, (*u).to_string()),
             ["reset-failed", u] => Cmd::ResetFailed((*u).to_string()),
             ["settle"] => Cmd::Settle,
             ["sleep", ms] => Cmd::Sleep(Duration::from_millis(
@@ -380,7 +398,8 @@ fn run_rookery(case: &Case) -> Trace {
     };
     for cmd in &case.script {
         match cmd {
-            Cmd::Job(ty, unit) => match r.request(&n(unit), *ty, JobMode::Replace) {
+            Cmd::Job(ty, unit, block) => match r.request(&n(unit), *ty, JobMode::Replace) {
+                Ok(_) if !block => {}
                 Ok(queued) => {
                     let ids: Vec<u32> = queued
                         .iter()
@@ -493,9 +512,10 @@ checkpoint() {{
     ));
     for cmd in &case.script {
         let line = match cmd {
-            Cmd::Job(ty, unit) => format!(
-                "timeout {} systemctl {ty} {} >/dev/null 2>&1\n",
+            Cmd::Job(ty, unit, block) => format!(
+                "timeout {} systemctl {}{ty} {} >/dev/null 2>&1\n",
                 JOB_DEADLINE.as_secs(),
+                if *block { "" } else { "--no-block " },
                 quote(unit)
             ),
             Cmd::ResetFailed(unit) => format!("systemctl reset-failed {}\n", quote(unit)),

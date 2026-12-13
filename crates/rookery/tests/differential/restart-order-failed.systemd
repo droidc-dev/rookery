@@ -1,0 +1,17 @@
+checkpoint 1
+job b.service start done
+job r.service start done
+order 1 b.service start
+order 2 r.service start
+state b.service active exited success 0
+state fail.service inactive dead success 0
+state r.service active exited success 0
+checkpoint 2
+job b.service restart failed
+job fail.service start done
+job r.service restart dependency
+order 3 r.service stop
+order 4 b.service stop
+state b.service failed failed exit-code 0
+state fail.service inactive dead success 0
+state r.service inactive dead success 0

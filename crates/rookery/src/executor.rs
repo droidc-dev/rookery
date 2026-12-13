@@ -26,10 +26,11 @@
 //!   ends with that restart.
 //! - A job waits while a job it is ordered after is queued or running. The order is worked out
 //!   from `After=`/`Before=` between the units of all queued jobs, by the planner's rule (starts in
-//!   that order, stops in the reverse, a stop before a start), so jobs of different transactions
-//!   are ordered too. Jobs of a transaction planned with `ignore-dependencies` neither wait nor are
-//!   waited for. Should the queued jobs ever wait on each other in a cycle, the first of them by
-//!   unit name runs anyway, with a notice.
+//!   that order, stops in the reverse, a stop before a start, and a restart as a stop until its
+//!   stop half is done, then as a start), so jobs of different transactions are ordered too.
+//!   Jobs of a transaction planned with `ignore-dependencies` neither wait nor are waited for.
+//!   Should the queued jobs ever wait on each other in a cycle, the first of them by unit name
+//!   runs anyway, with a notice.
 //! - When a start (or a `Requisite=` check) fails, the queued start jobs of the units that
 //!   `Requires=`, `BindsTo=` or `Requisite=` it *and* are ordered after it end with `dependency`,
 //!   and so on down the chain (`systemd.unit(5)`, `Requires=`). Without the ordering they run.
@@ -44,21 +45,30 @@
 //!
 //! - The other job types act on the unit's state when they run, not when they were queued. A unit
 //!   that is inactive, failed or stopping counts as down. `restart` stops a unit that is up and
-//!   starts it again as one job with one result, passing through `inactive` (or `failed`, if the
-//!   stop fails) on the way, which other units react to as below; on a unit that is inactive or
-//!   failed it is a start, and is reported as a `start` job, as systemd's. `try-restart` is a
-//!   restart on a unit that is up, reported as a `restart` job, and done at once on one that is
-//!   down. `reload` runs the
-//!   lifecycle's reload on a service that is up, is done at once on a target or another unit that
-//!   runs nothing, and ends `skipped`, with a log line, on a unit no longer up. `try-reload` is a
-//!   reload on a unit that is up and done otherwise; `reload-or-restart` reloads a unit that is
-//!   active or reloading and is a start otherwise (joining a start under way, or starting a
-//!   service waiting to restart on its own), as systemd's collapse to start or reload. A restart checks `Condition*=`/`Assert*=` before it stops: if
-//!   the start is ruled out the unit is still stopped, and the job ends done (condition) or failed
-//!   (assert).
+//!   starts it again as one job with one result, in two halves, as systemd turns a restart job
+//!   into a start job once its stop is done: the stop half runs, and is ordered, as a stop; then
+//!   the job waits again, and runs, as a start, so a unit that requires the restarted one and is
+//!   ordered after it is stopped before it and started after it. In between the unit is
+//!   `inactive` (or `failed`, if the stop fails), which other units react to as below. The start
+//!   half checks `Condition*=`, `Assert*=` and `BindsTo=` as a start does: if they rule it out the
+//!   unit stays stopped and the job ends as that start would. A service waiting to restart on its
+//!   own is stopped there by the stop half, so the `RestartSec=` timer doesn't start it out of
+//!   order. The descriptor store `FileDescriptorStorePreserve=restart` keeps for the start half is
+//!   released if the job ends without it starting the service. On a unit that is inactive or
+//!   failed a restart is a start, and is reported as a `start` job, as systemd's. `try-restart`
+//!   is a restart on a unit that is up, reported as a `restart` job, and done at once on one that
+//!   is down. `reload` runs the lifecycle's reload on a service that is up, is done at once on a
+//!   target or another unit that runs nothing, and ends `skipped`, with a log line, on a unit no
+//!   longer up. `try-reload` is a reload on a unit that is up, reported as a `reload` job, and done
+//!   otherwise; `reload-or-restart` reloads a unit that is active or reloading and is a start
+//!   otherwise (joining a start under way, or starting a service waiting to restart on its own),
+//!   as systemd's collapse to start or reload, reported as that.
 //! - A job on a unit that already has one merges with it when it is still waiting (a start and a
 //!   reload become `reload-or-restart`, [`crate::job::JobType::merge`]), joins it when it runs and
-//!   the merge adds nothing, and otherwise waits behind it. A stop replaces any other job. A
+//!   the merge adds nothing, becomes a restart that runs again from its stop half when it runs and
+//!   the merge makes it one (a restart of a unit whose start or reload is under way, as systemd
+//!   re-runs a running job merged into a restart), and otherwise waits behind it. A stop replaces
+//!   any other job. A
 //!   `Requisite=` check merged into a job that doesn't start the unit (a try-restart, a reload)
 //!   stays with it: the job fails, failing what needs the unit, if the unit isn't up when it runs.
 //! - `JobTimeoutSec=` runs from when a job is queued, `JobRunningTimeoutSec=` from when it starts
@@ -89,7 +99,9 @@
 //!   `OnSuccess=` units as well: the man page names the state, not how it was reached. So does a
 //!   restart job, whose stop half passes through `inactive` or `failed` (a start job that waited
 //!   for a service to stop on its own too), but what is bound to the unit isn't stopped: the job
-//!   is bringing it back (a restart reaches what is bound to the unit as a `try-restart`).
+//!   is bringing it back (a restart reaches what is bound to the unit as a `try-restart`), unless
+//!   by the time the change is reacted to the job is gone and the unit is still down (its start
+//!   half ruled out, or refused by the start limit).
 //! - `Upholds=`: when a unit becomes active, the units it upholds that are down with no job are
 //!   started, and when an upheld unit goes down with no job while a unit upholding it is active,
 //!   it is started again, in `fail` mode so it never cancels jobs queued for others; not while the
@@ -300,9 +312,9 @@ struct Job {
     then: Option<Box<Job>>,
     /// When the job times out (`JobTimeoutSec=`, `JobRunningTimeoutSec=`).
     deadline: Option<Instant>,
-    /// A restart whose start won't happen (a `Condition*=` or `Assert*=` not met): the result
-    /// to end with once the stop is done.
-    after_stop: Option<JobResult>,
+    /// A restart whose stop half is done: it now waits, is ordered and runs as a start, as systemd
+    /// turns the job into a start job.
+    start_half: bool,
     /// A check (`Requisite=`) merged into a job that doesn't start the unit (a try-restart, a
     /// reload): the job fails, as the check would, if the unit isn't active when it runs.
     check: bool,
@@ -324,9 +336,24 @@ impl Job {
         };
     }
 
-    /// Whether a failure of this job fails what needs the unit and waits for it.
+    /// Whether a failure of this job fails what needs the unit and waits for it: not a restart
+    /// still to stop the unit, which systemd's doesn't fail until it has become a start.
     fn brings_up(&self) -> bool {
-        self.check || brings_up(self.ty)
+        self.check || (brings_up(self.ty) && !self.ordered_as_stop())
+    }
+
+    /// Whether the job is ordered as a stop: a stop, or a restart until its stop half is done.
+    fn ordered_as_stop(&self) -> bool {
+        self.ty.ordered_as_stop() && !self.start_half
+    }
+
+    /// The type the job acts as now: a start, once a restart's stop half is done.
+    fn acting_as(&self) -> JobType {
+        if self.start_half {
+            JobType::Start
+        } else {
+            self.ty
+        }
     }
 
     fn info(&self, unit: &UnitName) -> JobInfo {
@@ -373,10 +400,11 @@ struct Change {
     /// It entered `failed` from any other state, `inactive` included (a start refused by the
     /// start limit), or passed through it on an automatic restart: what `OnFailure=` reacts to.
     entered_failed: bool,
-    /// It went down only in passing, on its way straight back up under a restart job (or a start
-    /// job that waited for it to stop), which may have ended by the time this is reacted to:
-    /// `BindsTo=` doesn't react, as the job that brings it back is still there in systemd when it
-    /// would. (`Upholds=` finds it up again by then.) Not set when the start was refused.
+    /// It went down under a job that brings it back: a restart's stop half (or a start job that
+    /// waited for it to stop), which may have ended by the time this is reacted to. `BindsTo=`
+    /// doesn't react unless the unit is still down then with no such job left (its start was
+    /// ruled out or refused), as the job that brings it back is still there in systemd when it
+    /// would. (`Upholds=` finds it up again, or a job queued for it.)
     returning: bool,
 }
 
@@ -479,23 +507,29 @@ impl Executor {
     /// What a request is planned against: the units that are up or coming up, and the queued jobs.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        let active = self
-            .units
-            .iter()
-            .filter(|(_, k)| {
-                matches!(
-                    k.active_state(),
-                    ActiveState::Active | ActiveState::Activating | ActiveState::Reloading
-                )
-            })
-            .map(|(u, _)| u.clone())
-            .collect();
+        let in_state = |states: &[ActiveState]| {
+            self.units
+                .iter()
+                .filter(|(_, k)| states.contains(&k.active_state()))
+                .map(|(u, _)| u.clone())
+                .collect()
+        };
+        let active = in_state(&[
+            ActiveState::Active,
+            ActiveState::Activating,
+            ActiveState::Reloading,
+        ]);
+        let activating = in_state(&[ActiveState::Activating]);
         let pending = self
             .jobs
             .iter()
             .map(|(u, j)| (u.clone(), j.then.as_ref().map_or(j.ty, |t| t.ty)))
             .collect();
-        Snapshot { active, pending }
+        Snapshot {
+            active,
+            activating,
+            pending,
+        }
     }
 
     /// The unit's `ActiveState`; `inactive` for one the executor hasn't run.
@@ -576,7 +610,7 @@ impl Executor {
             unordered,
             then: None,
             deadline,
-            after_stop: None,
+            start_half: false,
             check: false,
         }
     }
@@ -664,14 +698,26 @@ impl Executor {
                 JobState::Running => self.queue_behind(unit, ty, unordered, now),
             }
         } else {
-            let merged = front_ty.merge(ty).expect("neither is a stop");
             let front = self.jobs.get_mut(unit).expect("queued");
+            let acting = front.acting_as();
+            let merged = acting.merge(ty).expect("neither is a stop");
             if front_state == JobState::Waiting {
                 front.merge(ty);
                 front.unordered &= unordered;
                 return front.info(unit);
             }
-            if merged == front_ty {
+            if merged == JobType::Restart && acting != JobType::Restart {
+                // A restart of a unit whose start or reload runs: the job becomes the restart and
+                // runs again, from its stop half, which stops what is under way (systemd's
+                // job_install() re-runs a running job merged into one it can't do yet).
+                front.ty = JobType::Restart;
+                front.start_half = false;
+                front.check = false;
+                front.state = JobState::Waiting;
+                front.unordered &= unordered;
+                return front.info(unit);
+            }
+            if merged == acting {
                 // The running job does all this one would.
                 front.unordered &= unordered;
                 return front.info(unit);
@@ -717,13 +763,15 @@ impl Executor {
             return false;
         };
         // Starts follow the ordering, stops reverse it, a stop goes before a start: reverse it
-        // when the later unit's job is a stop. Restarts and reloads are ordered like starts.
+        // when the later unit's job is a stop, or a restart that hasn't stopped the unit yet
+        // (systemd's job_compare()). Reloads, and restarts on their start half, are ordered like
+        // starts.
         let (before, after) = if first_is_before {
             (first, then)
         } else {
             (then, first)
         };
-        let later_stops = self.jobs[after].ty == JobType::Stop;
+        let later_stops = self.jobs[after].ordered_as_stop();
         if later_stops {
             after == first && before == then
         } else {
@@ -772,6 +820,10 @@ impl Executor {
     fn run(&mut self, unit: &UnitName, now: Instant) {
         let ty = self.mark_running(unit, now);
         self.ensure_unit(unit);
+        if self.jobs[unit].start_half {
+            self.run_start(unit, now);
+            return;
+        }
         let state = self.active_state(unit);
         let up = matches!(state, ActiveState::Active | ActiveState::Reloading);
         // What the "try" and "or" jobs do is decided now, from the unit's state when they run:
@@ -797,12 +849,21 @@ impl Executor {
         }
         // The type systemd reports the job under: a restart of a unit that is inactive or failed
         // has no stop half and is a start (systemd's stop half finds nothing to do and the job
-        // turns into its start half), and a try-restart of one that isn't down is a restart
-        // (`job_type_collapse()`). A restart of a unit already stopping stays a restart: its stop
-        // half joins that stop.
+        // turns into its start half), a try-restart of one that isn't down is a restart, a
+        // try-reload of one that is up a reload, and a reload-or-restart a reload of one that is
+        // up and a start otherwise (`job_type_collapse()`; one that can't reload is planned as a
+        // restart). A restart of a unit already stopping stays a restart: its stop half joins
+        // that stop.
+        let restart = ty;
         let ty = match ty {
             JobType::Restart if is_down(state) => JobType::Start,
             JobType::TryRestart if !down => JobType::Restart,
+            JobType::TryReload if up => JobType::Reload,
+            JobType::ReloadOrRestart if !up => JobType::Start,
+            JobType::ReloadOrRestart if self.graph.unit(unit).is_some_and(can_reload) => {
+                JobType::Reload
+            }
+            JobType::ReloadOrRestart => JobType::Restart,
             ty => ty,
         };
         // Passed: what the job does from here fails nothing that needs the unit unless its type
@@ -810,6 +871,12 @@ impl Executor {
         let job = self.jobs.get_mut(unit).expect("running");
         job.check = false;
         job.ty = ty;
+        if restart == JobType::Restart && ty == JobType::Start {
+            // The stop half had nothing to do: the job waits again, as the start it now is.
+            job.state = JobState::Waiting;
+            self.dispatch(now);
+            return;
+        }
         match ty {
             JobType::VerifyActive => {
                 self.finish(
@@ -825,19 +892,9 @@ impl Executor {
             JobType::Stop => self.run_stop(unit, now),
             JobType::Start => self.run_start(unit, now),
             JobType::Restart => self.run_restart(unit, now),
-            JobType::TryRestart => self.finish(unit, JobResult::Done, now),
-            // As systemd's collapse: a reload of a unit that is active or reloading, otherwise a
-            // start, which joins one under way (activating, or waiting to restart on its own).
-            JobType::ReloadOrRestart if !up => self.run_start(unit, now),
-            JobType::ReloadOrRestart => {
-                if self.graph.unit(unit).is_some_and(can_reload) {
-                    self.run_reload(unit, now);
-                } else {
-                    self.run_restart(unit, now);
-                }
-            }
-            JobType::Reload | JobType::TryReload if up => self.run_reload(unit, now),
-            JobType::TryReload => self.finish(unit, JobResult::Done, now),
+            JobType::TryRestart | JobType::TryReload => self.finish(unit, JobResult::Done, now),
+            JobType::ReloadOrRestart => unreachable!("collapsed above"),
+            JobType::Reload if up => self.run_reload(unit, now),
             JobType::Reload => {
                 self.log(format!(
                     "{unit}: not reloaded: it is {}, not active",
@@ -906,48 +963,35 @@ impl Executor {
                 self.with_service(unit, now, |s| s.start(now));
                 return;
             }
-            Kind::Target { .. } | Kind::Assumed { .. } => self.set_active(unit, true),
+            Kind::Target { .. } | Kind::Assumed { .. } => self.set_active(unit, true, false),
             Kind::Skipped { .. } => self.notice_skipped(unit),
         }
         self.finish(unit, JobResult::Done, now);
     }
 
-    /// A restart: the start's checks are made first, but a restart whose start won't happen still
-    /// stops the unit and then ends as that start would have (done for a condition, failed for an
-    /// assert, `dependency` for a unit it is bound to that isn't active), as a stop followed by a
-    /// start would.
+    /// A restart's stop half: stops the unit as a restart does, and then has the job wait again
+    /// as its start half ([`Executor::stop_half_done`]). A start a condition, an assert or
+    /// `BindsTo=` rules out then leaves the unit stopped, as a stop followed by a start would.
     fn run_restart(&mut self, unit: &UnitName, now: Instant) {
-        let blocked = self
-            .start_blocked(unit)
-            .or_else(|| self.bound_inactive(unit));
         match self.units.get(unit).expect("ensured") {
             Kind::Service(_) => {
-                match blocked {
-                    Some(result) => {
-                        self.jobs.get_mut(unit).expect("running").after_stop = Some(result);
-                        self.with_service(unit, now, |s| s.stop(now));
-                    }
-                    None => self.with_service(unit, now, |s| s.restart(now)),
-                }
+                // The job result the lifecycle gives at the end of the stop is the stop half's.
+                self.with_service(unit, now, |s| s.restart(now));
                 return;
             }
-            Kind::Target { .. } | Kind::Assumed { .. } => {
-                // Up (a restart of one that is down is a start): it stops and starts again, going
-                // down in between.
-                if blocked.is_none() {
-                    self.changes.push_back(Change {
-                        unit: unit.clone(),
-                        went_down: Some(ActiveState::Inactive),
-                        came_up: true,
-                        entered_failed: false,
-                        returning: true,
-                    });
-                }
-                self.set_active(unit, blocked.is_none());
-            }
-            Kind::Skipped { .. } => self.notice_skipped(unit),
+            Kind::Target { .. } | Kind::Assumed { .. } => self.set_active(unit, false, true),
+            Kind::Skipped { .. } => {}
         }
-        self.finish(unit, blocked.unwrap_or(JobResult::Done), now);
+        self.stop_half_done(unit, now);
+    }
+
+    /// The running restart's stop half is done: the job waits again, as a start, for what it is
+    /// ordered after, keeping its id.
+    fn stop_half_done(&mut self, unit: &UnitName, now: Instant) {
+        let job = self.jobs.get_mut(unit).expect("running");
+        job.start_half = true;
+        job.state = JobState::Waiting;
+        self.dispatch(now);
     }
 
     fn run_reload(&mut self, unit: &UnitName, now: Instant) {
@@ -965,7 +1009,7 @@ impl Executor {
                 self.with_service(unit, now, |s| s.stop(now));
                 return;
             }
-            Kind::Target { .. } | Kind::Assumed { .. } => self.set_active(unit, false),
+            Kind::Target { .. } | Kind::Assumed { .. } => self.set_active(unit, false, false),
             Kind::Skipped { .. } => {}
         }
         self.finish(unit, JobResult::Done, now);
@@ -1033,8 +1077,9 @@ impl Executor {
         self.take()
     }
 
-    /// Sets a target's, slice's, socket's, mount's or device's state, noting the change.
-    fn set_active(&mut self, unit: &UnitName, active: bool) {
+    /// Sets a target's, slice's, socket's, mount's or device's state, noting the change;
+    /// `returning` for a restart's stop half (see [`Change::returning`]).
+    fn set_active(&mut self, unit: &UnitName, active: bool, returning: bool) {
         let (Some(Kind::Target { active: a }) | Some(Kind::Assumed { active: a })) =
             self.units.get_mut(unit)
         else {
@@ -1047,7 +1092,7 @@ impl Executor {
                 went_down: (!active).then_some(ActiveState::Inactive),
                 came_up: active,
                 entered_failed: false,
-                returning: false,
+                returning,
             });
         }
     }
@@ -1141,8 +1186,9 @@ impl Executor {
         if let Some(state) = change.went_down {
             // `BindsTo=` also stops the binding unit "when a listed unit stops unexpectedly
             // (which includes when it fails)". One stopped by a job was stopped with it already;
-            // one with a start queued (a restart) is coming back.
-            if !change.returning && !self.coming_up(unit) {
+            // one with a start queued (a restart) is coming back, or came back.
+            let back = change.returning && !is_down(self.active_state(unit));
+            if !back && !self.coming_up(unit) {
                 let binders: Vec<UnitName> = self
                     .graph
                     .on(unit, DependencyKind::BindsTo)
@@ -1393,6 +1439,12 @@ impl Executor {
         if let Some(then) = job.then.take() {
             self.jobs.insert(unit.clone(), *then);
         }
+        // A restart that ends with the service still down (its start half ruled out, failed by a
+        // dependency, timed out) lets go of what the stop half kept for that start.
+        if let Some(Kind::Service(s)) = self.units.get_mut(unit) {
+            let actions = s.drop_restart();
+            self.handle(unit, actions, now);
+        }
         if job.brings_up()
             && matches!(
                 result,
@@ -1506,11 +1558,11 @@ impl Executor {
         let (was, was_sub) = (s.active_state(), s.state());
         let actions = call(s);
         let (state, sub) = (s.active_state(), s.state());
-        // A restart, or a start that waited for the service to stop, went down on the way from
-        // stopping to starting: other units react to that as to any stop, and to what follows
-        // as a change from there. `BindsTo=` spares what is bound to it when the start went ahead
-        // (its job may be done already, for a service with nothing to run on start), not when the
-        // start limit refused it and the unit is down.
+        // A start that waited for the service to stop went down on the way from stopping to
+        // starting: other units react to that as to any stop, and to what follows as a change
+        // from there. `BindsTo=` spares what is bound to it when the start went ahead (its job
+        // may be done already, for a service with nothing to run on start), not when the start
+        // limit refused it and the unit is down; so for a restart's stop half.
         let passed = s.take_passed_down();
         if let Some(down) = passed {
             self.changes.push_back(Change {
@@ -1518,15 +1570,19 @@ impl Executor {
                 went_down: Some(down),
                 came_up: false,
                 entered_failed: down == ActiveState::Failed,
-                returning: !is_down(state),
+                returning: true,
             });
         }
+        // A restart's stop half going down: its start half follows.
+        let restarting = self.jobs.get(unit).is_some_and(|j| {
+            j.state == JobState::Running && j.ty == JobType::Restart && !j.start_half
+        });
         let was = passed.unwrap_or(was);
         let Some(Kind::Service(s)) = self.units.get(unit) else {
             return;
         };
-        let restarting = sub == SubState::AutoRestart && was_sub != SubState::AutoRestart;
-        let went_down = if restarting && !direct {
+        let auto_restart = sub == SubState::AutoRestart && was_sub != SubState::AutoRestart;
+        let went_down = if auto_restart && !direct {
             // `RestartMode=normal`: "the service restarts by going through a failed/inactive
             // state", which the lifecycle doesn't stop in; other units react as if it had.
             Some(if s.result() == lifecycle::ServiceResult::Success {
@@ -1540,12 +1596,12 @@ impl Executor {
         // `OnFailure=` units start when the unit "enters the "failed" state", from whatever state,
         // so also from `inactive` when a start is refused by the start limit. That isn't going
         // down: nothing bound to it or upholding it reacts.
-        let entered_failed = if restarting {
+        let entered_failed = if auto_restart {
             went_down == Some(ActiveState::Failed)
         } else {
             state == ActiveState::Failed && was != ActiveState::Failed
         };
-        let came_up = !restarting
+        let came_up = !auto_restart
             && state != was
             && matches!(state, ActiveState::Activating | ActiveState::Active);
         if went_down.is_some() || came_up || entered_failed {
@@ -1554,7 +1610,7 @@ impl Executor {
                 went_down,
                 came_up,
                 entered_failed,
-                returning: false,
+                returning: restarting && went_down.is_some(),
             });
         }
         let Some(Kind::Service(s)) = self.units.get_mut(unit) else {
@@ -1650,9 +1706,11 @@ impl Executor {
                 continue;
             };
             if job.state == JobState::Running {
-                // A restart whose start was ruled out ends as that start would have.
-                let result = job.after_stop.take().unwrap_or(result);
-                self.finish(unit, result, now);
+                if job.ty == JobType::Restart && !job.start_half {
+                    self.stop_half_done(unit, now);
+                } else {
+                    self.finish(unit, result, now);
+                }
             }
         }
     }
@@ -2618,12 +2676,20 @@ mod tests {
             show(&t.ex.exited(&n("a.service"), 10, None, Some(2), t.now)),
             [] as [String; 0]
         );
-        // Straight from stopping to starting, under a new invocation.
+        // Stopped, then, with nothing to wait for, started under a new invocation, by the same
+        // job.
+        let id = t.job_id("a.service");
         assert_eq!(
             show(&t.ex.processes_gone(&n("a.service"), t.now)),
-            ["a.service new invocation", "a.service spawn Main /bin/a"]
+            [
+                "a.service timer off",
+                "a.service new invocation",
+                "a.service timer on",
+                "a.service spawn Main /bin/a"
+            ]
         );
         assert_eq!(t.state("a.service"), "activating");
+        assert_eq!(t.job_id("a.service"), id);
         assert_eq!(
             t.spawned("a.service", Role::Main, 11),
             ["a.service timer off", "a.service restart done"]
@@ -2651,6 +2717,248 @@ mod tests {
         assert_eq!(
             t.spawned("a.service", Role::Main, 11),
             ["a.service timer off", "a.service start done"]
+        );
+    }
+
+    /// Restarting a unit that another requires and is ordered after stops that one, then this
+    /// one, then starts this one, then that one (#2): each restart is ordered as a stop until its
+    /// stop half is done, and then waits again, as a start, under the same job.
+    #[test]
+    fn a_restart_is_ordered_as_a_stop_until_it_has_stopped() {
+        let mut t = units(&[
+            ("b.service", "[Service]\nExecStart=/bin/b\n"),
+            (
+                "r.service",
+                "Requires=b.service\nAfter=b.service\n[Service]\nExecStart=/bin/r\n",
+            ),
+        ]);
+        run_simple(&mut t, "b.service", 10);
+        run_simple(&mut t, "r.service", 11);
+        // r's stop half goes first; b's waits for it.
+        assert_eq!(
+            t.request("b.service", JobType::Restart),
+            [
+                "r.service kill Unit 15",
+                "r.service kill Unit 18",
+                "r.service timer on"
+            ]
+        );
+        let (b, r) = (t.job_id("b.service"), t.job_id("r.service"));
+        // r is down and its restart waits again, as a start ordered after b: b's stop half runs.
+        assert_eq!(
+            t.exit("r.service", 11, 0),
+            [
+                "r.service timer off",
+                "b.service kill Unit 15",
+                "b.service kill Unit 18",
+                "b.service timer on"
+            ]
+        );
+        assert_eq!(t.state("r.service"), "inactive");
+        // b's start half follows at once; r's still waits.
+        assert_eq!(
+            t.exit("b.service", 10, 0),
+            [
+                "b.service timer off",
+                "b.service new invocation",
+                "b.service timer on",
+                "b.service spawn Main /bin/b"
+            ]
+        );
+        assert_eq!(
+            t.spawned("b.service", Role::Main, 12),
+            [
+                "b.service timer off",
+                "b.service restart done",
+                "r.service new invocation",
+                "r.service timer on",
+                "r.service spawn Main /bin/r"
+            ]
+        );
+        assert_eq!(t.job_id("r.service"), r);
+        assert_ne!(b, r);
+        assert_eq!(
+            t.spawned("r.service", Role::Main, 13),
+            ["r.service timer off", "r.service restart done"]
+        );
+    }
+
+    /// A restart's start half fails what requires the unit and waits for it to start: r's
+    /// restart, its own start half waiting, ends `dependency` and leaves r down
+    /// (`tests/differential/restart-order-failed.case`). Its stop half, still to come when
+    /// systemd's job is a restart, isn't failed that way.
+    #[test]
+    fn a_restart_whose_start_half_fails_fails_what_requires_the_unit() {
+        let mut t = units(&[
+            (
+                "b.service",
+                "[Service]\nExecStartPre=/bin/pre\nExecStart=/bin/b\n",
+            ),
+            (
+                "r.service",
+                "Requires=b.service\nAfter=b.service\n[Service]\nExecStart=/bin/r\nFileDescriptorStoreMax=1\nFileDescriptorStorePreserve=restart\n",
+            ),
+        ]);
+        t.request("r.service", JobType::Start);
+        t.spawned("b.service", Role::Control, 9);
+        t.exit("b.service", 9, 0);
+        t.spawned("b.service", Role::Main, 10);
+        t.spawned("r.service", Role::Main, 11);
+        assert_eq!(t.state("r.service"), "active");
+        t.request("b.service", JobType::Restart);
+        assert!(!t.ex.jobs[&n("r.service")].brings_up());
+        t.exit("r.service", 11, 0);
+        assert!(t.ex.jobs[&n("r.service")].brings_up());
+        t.exit("b.service", 10, 0);
+        t.spawned("b.service", Role::Control, 12);
+        let e = t.exit("b.service", 12, 1);
+        assert!(e.contains(&"b.service restart failed".to_string()), "{e:?}");
+        assert!(
+            e.contains(&"r.service restart dependency".to_string()),
+            "{e:?}"
+        );
+        assert!(!e.iter().any(|e| e.contains("spawn")), "{e:?}");
+        // The store r's stop half kept for its start is let go of.
+        assert!(
+            e.contains(&"r.service fd store Release".to_string()),
+            "{e:?}"
+        );
+        assert_eq!(t.state("r.service"), "inactive");
+        assert_eq!(t.state("b.service"), "failed");
+    }
+
+    /// A restart of a unit whose restart is on its start half runs again from its stop half, as
+    /// systemd re-runs the start job the restart turned into, merged into a restart; one on its
+    /// stop half joins it.
+    #[test]
+    fn a_restart_during_a_restarts_start_half_runs_it_again() {
+        let mut t = units(&[(
+            "a.service",
+            "[Service]\nExecStartPre=/bin/pre\nExecStart=/bin/a\n",
+        )]);
+        t.request("a.service", JobType::Start);
+        t.spawned("a.service", Role::Control, 9);
+        t.exit("a.service", 9, 0);
+        t.spawned("a.service", Role::Main, 10);
+        t.request("a.service", JobType::Restart);
+        let id = t.job_id("a.service");
+        // On its stop half: joined.
+        assert_eq!(t.request("a.service", JobType::Restart), [] as [String; 0]);
+        assert_eq!(t.ex.jobs().len(), 1);
+        let e = t.exit("a.service", 10, 0);
+        assert_eq!(e.last().unwrap(), "a.service spawn Control /bin/pre");
+        // On its start half: run again, stopping that start.
+        t.spawned("a.service", Role::Control, 11);
+        assert_eq!(
+            t.request("a.service", JobType::Restart),
+            ["a.service kill Unit 15", "a.service kill Unit 18"]
+        );
+        assert_eq!(t.job_id("a.service"), id);
+        assert_eq!(t.ex.jobs().len(), 1);
+        let e = t.exit("a.service", 11, 1);
+        assert_eq!(e.last().unwrap(), "a.service spawn Control /bin/pre");
+        t.spawned("a.service", Role::Control, 12);
+        t.exit("a.service", 12, 0);
+        let e = t.spawned("a.service", Role::Main, 13);
+        assert_eq!(e.last().unwrap(), "a.service restart done");
+    }
+
+    /// Ordered the other way (r.service before b.service, which it requires), b stops first, then
+    /// r; r starts first, then b (`tests/differential/restart-order-before.case`).
+    #[test]
+    fn a_restart_ordered_before_what_it_restarts_stops_last_and_starts_first() {
+        let mut t = units(&[
+            ("b.service", "[Service]\nExecStart=/bin/b\n"),
+            (
+                "r.service",
+                "Requires=b.service\nBefore=b.service\n[Service]\nExecStart=/bin/r\n",
+            ),
+        ]);
+        run_simple(&mut t, "r.service", 11);
+        assert_eq!(t.state("b.service"), "activating");
+        t.spawned("b.service", Role::Main, 10);
+        let e = t.request("b.service", JobType::Restart);
+        assert!(e.contains(&"b.service kill Unit 15".to_string()), "{e:?}");
+        assert!(!e.iter().any(|e| e.starts_with("r.service")), "{e:?}");
+        let e = t.exit("b.service", 10, 0);
+        assert!(e.contains(&"r.service kill Unit 15".to_string()), "{e:?}");
+        assert!(!e.iter().any(|e| e.contains("spawn")), "{e:?}");
+        let e = t.exit("r.service", 11, 0);
+        assert_eq!(e.last().unwrap(), "r.service spawn Main /bin/r");
+        let e = t.spawned("r.service", Role::Main, 12);
+        assert!(e.contains(&"r.service restart done".to_string()), "{e:?}");
+        assert_eq!(e.last().unwrap(), "b.service spawn Main /bin/b");
+        let e = t.spawned("b.service", Role::Main, 13);
+        assert_eq!(e.last().unwrap(), "b.service restart done");
+    }
+
+    /// A unit bound to one whose restart passes through inactive isn't stopped while the restart
+    /// brings it back, but is when the restart's start half is refused and leaves it down with no
+    /// job (`tests/differential/restart-refused.case`).
+    #[test]
+    fn binds_to_reacts_to_a_restart_whose_start_is_refused() {
+        let mut t = units(&[
+            (
+                "b.service",
+                "StartLimitBurst=2\n[Service]\nExecStart=/bin/b\n",
+            ),
+            ("a.target", "BindsTo=b.service\n"),
+        ]);
+        run_simple(&mut t, "b.service", 10);
+        t.request("a.target", JobType::Start);
+        assert_eq!(t.state("a.target"), "active");
+        // The first restart brings it back: the target stays.
+        t.request("b.service", JobType::Restart);
+        let e = t.exit("b.service", 10, 0);
+        assert_eq!(logs(&e), [] as [&str; 0]);
+        t.spawned("b.service", Role::Main, 11);
+        assert_eq!(t.state("a.target"), "active");
+        // The second is over the start limit: b is left failed, and the target is stopped.
+        t.request("b.service", JobType::Restart);
+        let e = t.exit("b.service", 11, 0);
+        assert!(e.contains(&"b.service restart failed".to_string()), "{e:?}");
+        assert!(
+            logs(&e).contains(
+                &"a.target: stopping: b.service, which it is bound to (BindsTo=), is inactive"
+            ),
+            "{e:?}"
+        );
+        assert_eq!(t.state("b.service"), "failed");
+        assert_eq!(t.state("a.target"), "inactive");
+    }
+
+    /// A target's restart goes down and comes back, under one job: nothing bound to it is stopped.
+    #[test]
+    fn a_target_restart_spares_what_is_bound_to_it() {
+        let mut t = units(&[
+            ("t.target", ""),
+            ("a.target", "BindsTo=t.target\nAfter=t.target\n"),
+            ("w.target", "BindsTo=t.target\n"),
+        ]);
+        t.request("a.target", JobType::Start);
+        t.request("w.target", JobType::Start);
+        let e = t.request("t.target", JobType::Restart);
+        assert_eq!(logs(&e), [] as [&str; 0]);
+        assert!(e.contains(&"t.target restart done".to_string()), "{e:?}");
+        assert!(e.contains(&"a.target restart done".to_string()), "{e:?}");
+        for u in ["t.target", "a.target", "w.target"] {
+            assert_eq!(t.state(u), "active", "{u}");
+        }
+    }
+
+    /// A try-reload of a unit that is up is reported as the reload it is, as systemd collapses it.
+    #[test]
+    fn a_try_reload_of_a_unit_that_is_up_is_a_reload() {
+        let mut t = units(&[(
+            "a.service",
+            "[Service]\nExecStart=/bin/a\nExecReload=/bin/reload\n",
+        )]);
+        run_simple(&mut t, "a.service", 10);
+        t.request("a.service", JobType::TryReload);
+        t.spawned("a.service", Role::Control, 11);
+        assert_eq!(
+            t.exit("a.service", 11, 0),
+            ["a.service timer off", "a.service reload done"]
         );
     }
 
@@ -2705,12 +3013,16 @@ mod tests {
         assert_eq!(t.state("t.target"), "active");
         std::fs::remove_file(&flag).unwrap();
         let effects = t.request("c.service", JobType::Restart);
+        assert!(effects.contains(&"c.service kill Unit 15".to_string()));
+        // The start half checks the condition, once the stop is done.
+        let effects = t.exit("c.service", 10, 0);
         assert!(
-            effects[0].contains("skipped, ConditionPathExists="),
+            effects
+                .iter()
+                .any(|e| e.contains("skipped, ConditionPathExists=")),
             "{effects:?}"
         );
-        assert!(effects.contains(&"c.service kill Unit 15".to_string()));
-        t.exit("c.service", 10, 0);
+        assert_eq!(effects.last().unwrap(), "c.service restart done");
         assert_eq!(t.state("c.service"), "inactive");
         assert!(t.ex.jobs().iter().all(|j| j.unit != n("c.service")));
         // An assert fails the restart, once the stop is done.
@@ -2722,6 +3034,145 @@ mod tests {
         let effects = t.request("t.target", JobType::Restart);
         assert_eq!(effects.last().unwrap(), "t.target restart done");
         assert_eq!(t.state("t.target"), "inactive");
+    }
+
+    /// A restart of what a unit waiting to restart on its own requires and is ordered after
+    /// (measured, `restart-order-autorestart`): the unit's restart stops it there, and its start
+    /// waits for the other's, instead of the `RestartSec=` timer starting it in between.
+    #[test]
+    fn a_restart_keeps_a_unit_waiting_to_restart_on_its_own_from_starting_out_of_order() {
+        let mut t = units(&[
+            ("b.service", "[Service]\nExecStart=/bin/b\n"),
+            (
+                "u.service",
+                "Requires=b.service\nAfter=b.service\n[Service]\nExecStart=/bin/u\nRestart=always\nRestartSec=1\n",
+            ),
+        ]);
+        run_simple(&mut t, "b.service", 10);
+        run_simple(&mut t, "u.service", 11);
+        t.exit("u.service", 11, 1);
+        assert_eq!(t.state("u.service"), "activating");
+        // u has nothing left to stop: its stop half is done at once, and b's runs.
+        assert_eq!(
+            t.request("b.service", JobType::Restart),
+            [
+                "u.service timer off",
+                "b.service kill Unit 15",
+                "b.service kill Unit 18",
+                "b.service timer on"
+            ]
+        );
+        assert_eq!(t.state("u.service"), "inactive");
+        // The RestartSec= timer is gone: nothing starts u while b is down.
+        let later = t.now + std::time::Duration::from_secs(2);
+        assert!(!show(&t.ex.timer(&n("u.service"), later))
+            .iter()
+            .any(|e| e.starts_with("u.service spawn")));
+        assert_eq!(t.state("u.service"), "inactive");
+        t.exit("b.service", 10, 0);
+        // u starts once b is up, as a start job does (NRestarts zeroed).
+        let effects = t.spawned("b.service", Role::Main, 12);
+        assert_eq!(effects.last().unwrap(), "u.service spawn Main /bin/u");
+        assert_eq!(
+            t.spawned("u.service", Role::Main, 13),
+            ["u.service timer off", "u.service restart done"]
+        );
+        let Some(Kind::Service(u)) = t.ex.units.get(&n("u.service")) else {
+            panic!("u.service is a service");
+        };
+        assert_eq!(u.restarts(), 0);
+    }
+
+    /// `FileDescriptorStorePreserve=restart` keeps the store across a restart job's stop for its
+    /// start; a start half that never starts the service lets go of it, as a stop does.
+    #[test]
+    fn a_restart_whose_start_half_never_starts_releases_the_store() {
+        let dir = TempDir::new();
+        let flag = dir.write("flag", "");
+        let store = "FileDescriptorStoreMax=1\nFileDescriptorStorePreserve=restart\n";
+        let mut t = units(&[
+            (
+                "c.service",
+                &format!(
+                    "ConditionPathExists={}\n[Service]\nExecStart=/bin/c\n{store}",
+                    flag.display()
+                ),
+            ),
+            (
+                "k.service",
+                &format!("[Service]\nExecStart=/bin/k\n{store}"),
+            ),
+            (
+                "d.service",
+                &format!("[Service]\nExecStart=/bin/d\n{store}"),
+            ),
+            (
+                "e.service",
+                &format!("JobTimeoutSec=5\n[Service]\nExecStart=/bin/e\n{store}"),
+            ),
+            (
+                "w.service",
+                "Before=d.service e.service\n[Service]\nExecStart=/bin/w\n",
+            ),
+            (
+                "x.service",
+                &format!("[Service]\nExecStart=/bin/x\n{store}"),
+            ),
+        ]);
+        let released = |effects: &[String], unit: &str| {
+            effects
+                .iter()
+                .any(|e| *e == format!("{unit} fd store Release"))
+        };
+        // The condition rules the start half out.
+        t.up("c.service", 10);
+        std::fs::remove_file(&flag).unwrap();
+        assert!(!released(
+            &t.request("c.service", JobType::Restart),
+            "c.service"
+        ));
+        let effects = t.exit("c.service", 10, 0);
+        // Released once the job is over, as systemd releases a unit's resources once nothing
+        // more is to come for it.
+        let tail = &effects[effects.len() - 2..];
+        assert_eq!(
+            tail,
+            ["c.service restart done", "c.service fd store Release"]
+        );
+        // The start half starts it: kept.
+        t.up("k.service", 20);
+        t.request("k.service", JobType::Restart);
+        let mut effects = t.exit("k.service", 20, 0);
+        effects.extend(t.spawned("k.service", Role::Main, 21));
+        assert!(!released(&effects, "k.service"), "{effects:?}");
+        assert_eq!(effects.last().unwrap(), "k.service restart done");
+        // Start halves waiting behind a unit still stopping: one times out, a stop replaces the
+        // other.
+        t.up("w.service", 30);
+        t.up("d.service", 31);
+        t.up("e.service", 32);
+        t.request("w.service", JobType::Stop);
+        t.request("d.service", JobType::Restart);
+        let effects = t.exit("d.service", 31, 0);
+        assert!(!released(&effects, "d.service"), "{effects:?}");
+        assert_eq!(t.state("d.service"), "inactive");
+        t.request("e.service", JobType::Restart);
+        let effects = t.exit("e.service", 32, 0);
+        assert!(!released(&effects, "e.service"), "{effects:?}");
+        let job = t.job_id("e.service");
+        let later = t.now + std::time::Duration::from_secs(10);
+        let effects = show(&t.ex.job_timer(job, later));
+        assert!(
+            effects.contains(&"e.service restart timeout".to_string()),
+            "{effects:?}"
+        );
+        assert!(released(&effects, "e.service"), "{effects:?}");
+        assert_eq!(t.state("e.service"), "inactive");
+        let effects = t.request("d.service", JobType::Stop);
+        assert!(released(&effects, "d.service"), "{effects:?}");
+        // A plain restart of a unit that is down keeps nothing back and releases nothing extra.
+        let effects = t.request("x.service", JobType::Restart);
+        assert!(!released(&effects, "x.service"), "{effects:?}");
     }
 
     #[test]
@@ -2796,7 +3247,7 @@ mod tests {
             ["a.service timer off", "a.service reload failed"]
         );
         assert_eq!(t.state("a.service"), "active");
-        // Down: reload-or-restart starts it; up, it reloads.
+        // Down: reload-or-restart starts it, planned and reported as a start; up, it reloads.
         let mut t = units(&[(
             "a.service",
             "[Service]\nExecStart=/bin/a\nExecReload=/bin/reload\n",
@@ -2805,7 +3256,7 @@ mod tests {
         assert_eq!(effects.last().unwrap(), "a.service spawn Main /bin/a");
         assert_eq!(
             t.spawned("a.service", Role::Main, 10),
-            ["a.service timer off", "a.service reload-or-restart done"]
+            ["a.service timer off", "a.service start done"]
         );
         let effects = t.request("a.service", JobType::ReloadOrRestart);
         assert_eq!(
@@ -2859,20 +3310,33 @@ mod tests {
         let id = t.job_id("w.target");
         t.request("w.target", JobType::Restart);
         assert_eq!(t.job_id("w.target"), id);
-        assert!(t.ex.jobs().iter().any(|j| j.ty == JobType::Restart));
-        // A restart of a running start can't join it: it waits behind.
+        // Ordered as a stop, it runs first, finds nothing to stop, and waits again as the start
+        // it is now.
+        let w = t.ex.jobs().into_iter().find(|j| j.unit == n("w.target"));
+        assert_eq!(w.map(|j| j.ty), Some(JobType::Start));
+        assert_eq!(t.state("w.target"), "inactive");
+        // A reload of a running start can't join it: it waits behind.
         t.spawned("a.service", Role::Control, 10);
-        assert_eq!(t.request("a.service", JobType::Restart), [] as [String; 0]);
-        // And a reload merges with the waiting restart, which covers it.
-        t.request("a.service", JobType::Reload);
-        let jobs: Vec<String> =
+        let id = t.job_id("a.service");
+        assert_eq!(t.request("a.service", JobType::Reload), [] as [String; 0]);
+        let jobs = |t: &T| -> Vec<String> {
             t.ex.jobs()
                 .iter()
                 .filter(|j| j.unit == n("a.service"))
                 .map(|j| j.ty.to_string())
-                .collect();
-        assert_eq!(jobs, ["start", "restart"]);
-        // A start joins the running start.
+                .collect()
+        };
+        assert_eq!(jobs(&t), ["start", "reload"]);
+        // A restart makes the running start a restart, which runs again from its stop half,
+        // stopping the start under way, as systemd re-runs a running job merged into a restart
+        // (`tests/differential/restart-order-queued.case`); the reload still waits behind it.
+        assert_eq!(
+            t.request("a.service", JobType::Restart),
+            ["a.service kill Unit 15", "a.service kill Unit 18"]
+        );
+        assert_eq!(t.job_id("a.service"), id);
+        assert_eq!(jobs(&t), ["restart", "reload"]);
+        // A start joins the running restart.
         let (infos, _) = t.ex.enqueue(
             &Transaction::plan(
                 t.ex.graph(),
@@ -2884,16 +3348,12 @@ mod tests {
             .unwrap(),
             t.now,
         );
-        assert_eq!(infos[0].ty, JobType::Start);
-        // A stop drops the waiting job and replaces the running one.
+        assert_eq!(infos[0].ty, JobType::Restart);
+        assert_eq!(infos[0].id, id);
+        // A stop drops the waiting job and replaces the running one, joining its stop.
         assert_eq!(
             t.request("a.service", JobType::Stop),
-            [
-                "a.service restart canceled",
-                "a.service start canceled",
-                "a.service kill Unit 15",
-                "a.service kill Unit 18"
-            ]
+            ["a.service reload canceled", "a.service restart canceled"]
         );
     }
 
@@ -2901,18 +3361,16 @@ mod tests {
     fn a_check_merged_into_a_waiting_try_restart_still_fails_on_a_unit_that_is_down() {
         let mut t = units(&[
             (
-                "c.service",
-                "[Service]\nExecStartPre=/bin/pre\nExecStart=/bin/c\n",
+                "d.service",
+                "After=b.service\n[Service]\nExecStart=/bin/d\nExecStop=/bin/dstop\n",
             ),
-            (
-                "b.service",
-                "After=c.service\n[Service]\nExecStart=/bin/b\n",
-            ),
+            ("b.service", "[Service]\nExecStart=/bin/b\n"),
             ("a.target", "Requisite=b.service\nAfter=b.service\n"),
         ]);
-        t.request("c.service", JobType::Start);
-        t.spawned("c.service", Role::Control, 10);
-        // b's try-restart waits for c's start; a's check of b merges into it.
+        run_simple(&mut t, "d.service", 10);
+        t.request("d.service", JobType::Stop);
+        t.spawned("d.service", Role::Control, 11);
+        // b's try-restart, ordered as a stop, waits for d's stop; a's check of b merges into it.
         assert_eq!(
             t.request("b.service", JobType::TryRestart),
             [] as [String; 0]
@@ -2921,8 +3379,8 @@ mod tests {
         assert_eq!(t.request("a.target", JobType::Start), [] as [String; 0]);
         assert_eq!(t.job_id("b.service"), id);
         // b is down when it runs: the try-restart does nothing, and the check fails a.
-        t.exit("c.service", 10, 0);
-        let effects = t.spawned("c.service", Role::Main, 11);
+        t.exit("d.service", 11, 0);
+        let effects = t.exit("d.service", 10, 0);
         assert_eq!(
             effects[effects.len() - 4..],
             [
@@ -2940,24 +3398,22 @@ mod tests {
     fn a_check_merged_into_a_try_restart_of_a_unit_that_is_up_restarts_it() {
         let mut t = units(&[
             (
-                "c.service",
-                "[Service]\nExecStartPre=/bin/pre\nExecStart=/bin/c\n",
+                "d.service",
+                "After=b.service\n[Service]\nExecStart=/bin/d\nExecStop=/bin/dstop\n",
             ),
-            (
-                "b.service",
-                "After=c.service\n[Service]\nExecStart=/bin/b\n",
-            ),
+            ("b.service", "[Service]\nExecStart=/bin/b\n"),
             ("a.target", "Requisite=b.service\nAfter=b.service\n"),
         ]);
         t.up("b.service", 20);
-        t.request("c.service", JobType::Start);
-        t.spawned("c.service", Role::Control, 10);
+        run_simple(&mut t, "d.service", 10);
+        t.request("d.service", JobType::Stop);
+        t.spawned("d.service", Role::Control, 11);
         t.request("b.service", JobType::TryRestart);
         t.request("a.target", JobType::Start);
         // Up, b is restarted (reported as a restart, as systemd collapses it), and a starts once
         // it is.
-        t.exit("c.service", 10, 0);
-        let effects = t.spawned("c.service", Role::Main, 11);
+        t.exit("d.service", 11, 0);
+        let effects = t.exit("d.service", 10, 0);
         assert!(effects.contains(&"b.service kill Unit 15".to_string()));
         t.ex.exited(&n("b.service"), 20, None, Some(15), t.now);
         t.ex.processes_gone(&n("b.service"), t.now);
@@ -3024,7 +3480,7 @@ mod tests {
         t.exit("r.service", 11, 0);
         assert_eq!(
             t.spawned("r.service", Role::Main, 12),
-            ["r.service timer off", "r.service reload-or-restart done"]
+            ["r.service timer off", "r.service start done"]
         );
         assert_eq!(t.state("r.service"), "active");
         // In the middle of starting (here an automatic restart): the job joins that start.
@@ -3040,7 +3496,7 @@ mod tests {
         t.exit("r.service", 13, 0);
         assert_eq!(
             t.spawned("r.service", Role::Main, 14),
-            ["r.service timer off", "r.service reload-or-restart done"]
+            ["r.service timer off", "r.service start done"]
         );
     }
 
@@ -3978,9 +4434,49 @@ mod tests {
     }
 
     /// `BindsTo=` stops the binding unit when the bound one "stops unexpectedly", not when it goes
-    /// down with a start of its own queued (here a restart waiting for a unit it is ordered after).
+    /// down with a start of its own queued (here a restart's start half waiting for a unit it is
+    /// ordered after). a.service, not ordered against b.service, is restarted along with it and
+    /// up again, with no job, by then.
     #[test]
     fn binds_to_leaves_the_binding_unit_alone_while_the_bound_one_is_coming_back() {
+        let mut t = units(&[
+            ("x.service", "[Service]\nExecStart=/bin/x\n"),
+            (
+                "b.service",
+                "After=x.service\n[Service]\nExecStart=/bin/b\n",
+            ),
+            (
+                "a.service",
+                "BindsTo=b.service\n[Service]\nExecStart=/bin/a\n",
+            ),
+        ]);
+        run_simple(&mut t, "b.service", 10);
+        run_simple(&mut t, "a.service", 11);
+        t.request("x.service", JobType::Start);
+        // b's stop half doesn't wait for x's start; a's restart runs alongside.
+        let effects = t.request("b.service", JobType::Restart);
+        assert!(effects.contains(&"b.service kill Unit 15".to_string()));
+        assert!(effects.contains(&"a.service kill Unit 15".to_string()));
+        t.exit("a.service", 11, 0);
+        t.spawned("a.service", Role::Main, 12);
+        assert_eq!(t.state("a.service"), "active");
+        let effects = t.exit("b.service", 10, 0);
+        assert_eq!(logs(&effects), [] as [&str; 0]);
+        assert_eq!(t.state("b.service"), "inactive");
+        assert_eq!(t.state("a.service"), "active");
+        // Its start half waits for x.service, and then brings it back.
+        assert_eq!(t.ex.jobs().len(), 2);
+        t.spawned("x.service", Role::Main, 13);
+        t.spawned("b.service", Role::Main, 14);
+        assert_eq!(t.state("b.service"), "active");
+        assert_eq!(t.state("a.service"), "active");
+    }
+
+    /// The same with a.service ordered after b.service: a's restart stops it first and its start
+    /// half waits for b's, which waits for x.service; b going down finds a down with a job, and
+    /// both come back in order.
+    #[test]
+    fn binds_to_with_after_restarts_the_binding_unit_around_the_bound_one_coming_back() {
         let mut t = units(&[
             ("x.service", "[Service]\nExecStart=/bin/x\n"),
             (
@@ -3995,13 +4491,29 @@ mod tests {
         run_simple(&mut t, "b.service", 10);
         run_simple(&mut t, "a.service", 11);
         t.request("x.service", JobType::Start);
-        // The restart also queues a try-restart of a.service, which waits for it.
-        t.request("b.service", JobType::Restart);
-        assert_eq!(t.ex.jobs().len(), 3);
+        let effects = t.request("b.service", JobType::Restart);
+        assert!(effects.contains(&"a.service kill Unit 15".to_string()));
+        assert!(!effects.contains(&"b.service kill Unit 15".to_string()));
+        let effects = t.exit("a.service", 11, 0);
+        assert!(effects.contains(&"b.service kill Unit 15".to_string()));
         let effects = t.exit("b.service", 10, 0);
         assert_eq!(logs(&effects), [] as [&str; 0]);
+        assert_eq!(t.state("a.service"), "inactive");
         assert_eq!(t.state("b.service"), "inactive");
-        assert_eq!(t.state("a.service"), "active");
+        assert_eq!(t.ex.jobs().len(), 3);
+        assert_eq!(
+            t.spawned("x.service", Role::Main, 12).last().unwrap(),
+            "b.service spawn Main /bin/b"
+        );
+        assert_eq!(
+            t.spawned("b.service", Role::Main, 13).last().unwrap(),
+            "a.service spawn Main /bin/a"
+        );
+        assert_eq!(
+            t.spawned("a.service", Role::Main, 14),
+            ["a.service timer off", "a.service restart done"]
+        );
+        assert_eq!(t.state("b.service"), "active");
     }
 
     /// `BindsTo=` with `After=` on a service whose bound unit a condition skipped: the start ends
@@ -4063,7 +4575,7 @@ mod tests {
 
     /// A unit that comes up with a job left (a restart queued behind its start, waiting for a
     /// unit it is ordered after) isn't stopped for a bound unit that is down: systemd leaves
-    /// units with a job alone. Once the restart has brought it up it is.
+    /// units with a job alone. Once the job is done it is.
     #[test]
     fn binds_to_leaves_a_unit_with_a_job_alone() {
         let mut t = units(&[
@@ -4074,13 +4586,14 @@ mod tests {
             ),
             (
                 "a.service",
-                "BindsTo=b.service\nAfter=x.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/a\n",
+                "BindsTo=b.service\nAfter=x.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/a\nExecReload=/bin/r\n",
             ),
         ]);
         t.request("a.service", JobType::Start);
         t.spawned("a.service", Role::Main, 10);
         t.request("x.service", JobType::Start);
-        t.request("a.service", JobType::Restart);
+        // A reload can't join the running start: it waits behind it, and then for x.service.
+        t.request("a.service", JobType::Reload);
         let effects = t.exit("a.service", 10, 0);
         assert!(
             effects.contains(&"a.service start done".to_string()),
@@ -4089,7 +4602,7 @@ mod tests {
         assert_eq!(logs(&effects), [] as [&str; 0]);
         assert_eq!(t.state("a.service"), "active");
         t.spawned("x.service", Role::Main, 11);
-        t.spawned("a.service", Role::Main, 12);
+        t.spawned("a.service", Role::Control, 12);
         let effects = t.exit("a.service", 12, 0);
         assert_eq!(
             logs(&effects),

@@ -1,0 +1,45 @@
+# A unit bound to b.service, which a restart takes down while its start half waits for the start
+# of x.service (a oneshot b.service requires and is ordered after), which then fails (#2): a.service,
+# not ordered against b.service, is restarted along with it and up again by then.
+--- x.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'sleep 1; test ! -e @DIR@/fail'
+--- b.service
+[Unit]
+DefaultDependencies=no
+Requires=x.service
+After=x.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'echo "%n start" >> @LOG@'
+ExecStart=/bin/sleep 300
+--- a.service
+[Unit]
+DefaultDependencies=no
+BindsTo=b.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'echo "%n start" >> @LOG@'
+ExecStart=/bin/sleep 300
+--- fail.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/bin/touch @DIR@/fail
+--- script
+start a.service
+settle
+checkpoint
+start fail.service
+settle
+restart b.service
+settle
+checkpoint

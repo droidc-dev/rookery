@@ -1,0 +1,15 @@
+checkpoint 1
+job b.service start done
+job u.service start done
+order 1 b.service start
+order 2 u.service start
+state b.service active exited success 0
+state u.service activating auto-restart exit-code 0
+checkpoint 2
+job b.service restart done
+job u.service restart done
+order 3 b.service stop
+order 4 b.service start
+order 5 u.service start
+state b.service active exited success 0
+state u.service active running success 0

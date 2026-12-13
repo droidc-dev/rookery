@@ -20,7 +20,11 @@
 //!   job that isn't required goes; if neither is, the unit that declared the conflict is started
 //!   and the one it conflicts with is stopped.
 //! - Jobs are ordered only where `After=`/`Before=` says so: starts in that order, stops in the
-//!   reverse, and a stop before a start whichever way the ordering points.
+//!   reverse, and a stop before a start whichever way the ordering points. A restart is ordered
+//!   as a stop (systemd's `job_compare()`: "JOB_RESTART is JOB_STOP in disguise"): restarting a
+//!   unit that another requires and is ordered after stops that one first, then this one, then
+//!   starts this one and that one ([`crate::executor`] runs the start half as a start, once the
+//!   stop half is done; `tests/differential/restart-order-*.case`).
 //!
 //! What the man pages leave open, decided here and not checked against systemd:
 //!
@@ -35,13 +39,15 @@
 //! in what a start pulls in, and goes out as `try-restart` to the units that `Requires=`,
 //! `BindsTo=` or are `PartOf=` it (and those it `PropagatesStopTo=`), as required jobs; a reload
 //! goes out as `try-reload` along `PropagatesReloadTo=`/`ReloadPropagatedFrom=` to units that can
-//! reload, as wanted ones. `reload` needs a service with `ExecReload=` or `Type=notify-reload`
-//! ([`crate::service::can_reload`]) that is up or being started in the same transaction;
-//! `reload-or-restart` on one that can't reload is a `restart`, and on one that can is a reload
-//! when the unit is active and a start (refused by `RefuseManualStart=`, propagating no reload)
-//! when it isn't. A restart is refused by `RefuseManualStart=` or `RefuseManualStop=`, a reload
-//! by neither. Jobs on one unit merge
-//! ([`JobType::merge`]).
+//! reload, as wanted ones. As systemd's `job_type_collapse()`, a propagated `try-restart` is left
+//! out on a unit that isn't active, activating or reloading (even one with a start queued, which
+//! stays a start), and a `try-reload` on one that isn't active or reloading. `reload` needs a
+//! service with `ExecReload=` or `Type=notify-reload` ([`crate::service::can_reload`]) that is up
+//! or being started in the same transaction; `reload-or-restart` on one that can't reload is a
+//! `restart`, and on one that can is a reload when the unit is active or reloading and a `start`
+//! (refused by `RefuseManualStart=`, propagating no reload) when it isn't, activating included.
+//! A restart is refused by `RefuseManualStart=` or `RefuseManualStop=`, a reload by neither. Jobs
+//! on one unit merge ([`JobType::merge`]).
 //!
 //! `OnFailure=`, `OnSuccess=`, `Upholds=`, `StopWhenUnneeded=` and the part of `BindsTo=` that
 //! reacts to a unit stopping on its own don't change a plan: [`crate::executor`] queues their jobs
@@ -116,6 +122,13 @@ impl JobType {
     #[must_use]
     pub fn is_stop(self) -> bool {
         self == JobType::Stop
+    }
+
+    /// Whether the job is ordered as a stop: a stop, or a restart (a `try-restart` is one on a
+    /// unit that is up), which systemd orders as a stop until its stop half is done.
+    #[must_use]
+    pub(crate) fn ordered_as_stop(self) -> bool {
+        matches!(self, JobType::Stop | JobType::Restart | JobType::TryRestart)
     }
 
     /// Whether the job may start a unit that is down.
@@ -231,6 +244,9 @@ impl JobMode {
 pub struct Snapshot {
     /// Units that are active, activating or reloading, by id.
     pub active: BTreeSet<UnitName>,
+    /// The units in `active` that are only activating: up for a `try-restart`, not yet for a
+    /// `reload-or-restart` or `try-reload` (systemd's `job_type_collapse()`).
+    pub activating: BTreeSet<UnitName>,
     /// Jobs still queued from earlier transactions, by unit id.
     pub pending: BTreeMap<UnitName, JobType>,
 }
@@ -348,6 +364,13 @@ pub struct Transaction {
     warnings: Vec<String>,
 }
 
+impl Snapshot {
+    /// Active or reloading: what a reload applies to.
+    fn reloadable_now(&self, unit: &UnitName) -> bool {
+        self.active.contains(unit) && !self.activating.contains(unit)
+    }
+}
+
 impl Transaction {
     /// Plans a `ty` job on `unit` (by id or any name `graph` met it under) in `mode`.
     ///
@@ -409,7 +432,7 @@ impl Transaction {
         let refuse_keys: &[&str] = match ty {
             JobType::Stop => &["RefuseManualStop"],
             JobType::Start | JobType::VerifyActive => &["RefuseManualStart"],
-            JobType::ReloadOrRestart if reloadable && state.active.contains(&id) => &[],
+            JobType::ReloadOrRestart if reloadable && state.reloadable_now(&id) => &[],
             JobType::ReloadOrRestart if reloadable => &["RefuseManualStart"],
             JobType::Restart | JobType::TryRestart | JobType::ReloadOrRestart => {
                 &["RefuseManualStart", "RefuseManualStop"]
@@ -428,6 +451,7 @@ impl Transaction {
                 return Err(TransactionError::NotReloadable(id));
             }
             JobType::ReloadOrRestart if !reloadable => JobType::Restart,
+            JobType::ReloadOrRestart if !state.reloadable_now(&id) => JobType::Start,
             ty => ty,
         };
         let up =
@@ -600,6 +624,7 @@ impl Planner<'_> {
         let forward = |kind| g.of(unit, kind).map(|d| d.to.clone());
         let reverse = |kind| g.on(unit, kind).map(|d| d.from.clone());
         let up = self.state.active.contains(unit);
+        let reloadable_now = self.state.reloadable_now(unit);
         // What a restart restarts besides: what a stop would stop, as try-restarts (`Requires=`:
         // "stopped (or restarted)"; `PartOf=`: "stops or restarts").
         let restarts = |pulls: &mut Vec<(UnitName, JobType, Pull)>| {
@@ -631,8 +656,8 @@ impl Planner<'_> {
                 pulls.extend(self.pulls(&(unit.clone(), JobType::Start)));
                 if *ty == JobType::Restart {
                     restarts(&mut pulls);
-                } else if up {
-                    // Down, it is a start, which reloads nothing.
+                } else if reloadable_now {
+                    // Not active, it is a start, which reloads nothing.
                     reloads(&mut pulls);
                 }
             }
@@ -641,7 +666,7 @@ impl Planner<'_> {
                 restarts(&mut pulls);
             }
             JobType::Reload => reloads(&mut pulls),
-            JobType::TryReload if up => reloads(&mut pulls),
+            JobType::TryReload if reloadable_now => reloads(&mut pulls),
             JobType::TryRestart | JobType::TryReload => {}
             JobType::Start => {
                 for kind in [DependencyKind::Requires, DependencyKind::BindsTo] {
@@ -897,10 +922,11 @@ impl Planner<'_> {
                 JobType::Start | JobType::VerifyActive => {
                     active && pending.is_none_or(|p| !p.is_stop())
                 }
-                // Nothing to restart or reload on a unit that is down and not coming up.
-                JobType::TryRestart | JobType::TryReload => {
-                    !active && pending.is_none_or(|p| !p.may_start())
-                }
+                // Nothing to restart on a unit that isn't up or activating, or to reload on one
+                // that isn't up, whatever is queued for it: systemd collapses these to nothing by
+                // the unit's state, and a start queued stays a start.
+                JobType::TryRestart => !active,
+                JobType::TryReload => !self.state.reloadable_now(unit),
                 JobType::Restart | JobType::Reload | JobType::ReloadOrRestart => false,
             };
             if satisfied {
@@ -962,8 +988,9 @@ impl Planner<'_> {
                 continue;
             }
             // Starts follow the ordering, stops reverse it, and a stop goes before a start: all
-            // of which comes down to reversing it when the later unit is being stopped.
-            if later.is_stop() {
+            // of which comes down to reversing it when the later unit is being stopped, or
+            // restarted, which goes as a stop until its stop is done.
+            if later.ordered_as_stop() {
                 order.insert((after.clone(), before.clone()));
             } else {
                 order.insert((before.clone(), after.clone()));
@@ -1158,6 +1185,7 @@ mod tests {
     fn snapshot(active: &[&str]) -> Snapshot {
         Snapshot {
             active: active.iter().map(|u| n(u)).collect(),
+            activating: BTreeSet::new(),
             pending: BTreeMap::new(),
         }
     }
@@ -1964,8 +1992,10 @@ mod tests {
                 "req.service start!",
             ]
         );
-        // Ordered like starts.
-        assert!(order(&t).contains(&"b.service < r.service".to_string()));
+        // Ordered like stops: r.service, ordered after b.service, goes first (the executor then
+        // runs each start half as a start, in the start order).
+        assert!(order(&t).contains(&"r.service < b.service".to_string()));
+        assert!(!order(&t).contains(&"b.service < r.service".to_string()));
         // Nothing up to restart: a try-restart pulls in nothing and is planned to do nothing.
         let t = plan(
             &g,
@@ -2154,7 +2184,7 @@ mod tests {
             JobMode::Replace,
         );
         assert_eq!(jobs(&t), ["t.target restart!"]);
-        // Down, it starts what a start would.
+        // Down, it is a start, and starts what a start would.
         let t = plan(
             &g,
             &snapshot(&[]),
@@ -2162,10 +2192,7 @@ mod tests {
             JobType::ReloadOrRestart,
             JobMode::Replace,
         );
-        assert_eq!(
-            jobs(&t),
-            ["r.service reload-or-restart!", "req.service start!"]
-        );
+        assert_eq!(jobs(&t), ["r.service start!", "req.service start!"]);
         // Up, it reloads along PropagatesReloadTo=; down, it is a start, which reloads nothing.
         let u = Units::new(&[
             (
@@ -2187,8 +2214,107 @@ mod tests {
         let s = snapshot(&["p.service"]);
         assert_eq!(
             jobs(&plan(&g, &s, "r.service", ty, JobMode::Replace)),
+            ["r.service start!"]
+        );
+        // Activating is not yet up: a start, which joins the one under way and reloads nothing
+        // (`tests/differential/reload-activating.case`), and which RefuseManualStart= refuses.
+        let mut s = snapshot(&["r.service", "p.service"]);
+        s.activating.insert(n("r.service"));
+        assert_eq!(
+            jobs(&plan(&g, &s, "r.service", ty, JobMode::Replace)),
+            ["r.service start!"]
+        );
+        let u = Units::new(&[(
+            "r.service",
+            "RefuseManualStart=yes\n[Service]\nExecStart=/bin/r\nExecReload=/bin/r\n",
+        )]);
+        let g = u.graph(&["r.service"]);
+        assert_eq!(
+            error(&g, &s, "r.service", ty, JobMode::Replace),
+            TransactionError::Refused {
+                unit: n("r.service"),
+                ty
+            }
+        );
+        let s = snapshot(&["r.service"]);
+        assert_eq!(
+            jobs(&plan(&g, &s, "r.service", ty, JobMode::Replace)),
             ["r.service reload-or-restart!"]
         );
+    }
+
+    /// systemd collapses a propagated `try-restart` and `try-reload` by the unit's state alone
+    /// (`job_type_collapse()`): a restart reaches a unit that is active, activating or reloading,
+    /// a reload one that is active or reloading, and a start queued for a unit that is down stays
+    /// a start (`tests/differential/restart-order-queued.case`).
+    #[test]
+    fn propagated_try_jobs_collapse_by_the_units_state() {
+        let u = Units::new(&[
+            (
+                "b.service",
+                "PropagatesReloadTo=p.service\n[Service]\nExecStart=/bin/b\nExecReload=/bin/b\n",
+            ),
+            ("r.service", "Requires=b.service\nAfter=b.service\n"),
+            (
+                "p.service",
+                "[Service]\nExecStart=/bin/p\nExecReload=/bin/p\n",
+            ),
+        ]);
+        let g = u.graph(&["b.service", "r.service", "p.service"]);
+        // r.service down with a start queued: no try-restart.
+        let mut s = snapshot(&["b.service", "p.service"]);
+        s.pending.insert(n("r.service"), JobType::Start);
+        let t = plan(&g, &s, "b.service", JobType::Restart, JobMode::Replace);
+        assert_eq!(jobs(&t), ["b.service restart!"]);
+        // Activating, both are restarted; p.service activating isn't reloaded.
+        let mut s = snapshot(&["b.service", "r.service", "p.service"]);
+        s.activating.insert(n("r.service"));
+        s.activating.insert(n("p.service"));
+        let t = plan(&g, &s, "b.service", JobType::Restart, JobMode::Replace);
+        assert_eq!(jobs(&t), ["b.service restart!", "r.service try-restart!"]);
+        let t = plan(&g, &s, "b.service", JobType::Reload, JobMode::Replace);
+        assert_eq!(jobs(&t), ["b.service reload!"]);
+        s.activating.clear();
+        let t = plan(&g, &s, "b.service", JobType::Reload, JobMode::Replace);
+        assert_eq!(jobs(&t), ["b.service reload!", "p.service try-reload"]);
+    }
+
+    /// A restart is ordered as a stop, whichever unit declares the ordering and whichever way it
+    /// points (`tests/differential/restart-order-before.case`, `restart-order-chain.case`).
+    #[test]
+    fn restarts_are_ordered_as_stops() {
+        let u = Units::new(&[
+            ("a.service", ""),
+            ("b.service", "Requires=a.service\nAfter=a.service\n"),
+            ("c.service", "Requires=b.service\nAfter=b.service\n"),
+            ("x.service", "Requires=a.service\nBefore=a.service\n"),
+        ]);
+        let g = u.graph(&["a.service", "b.service", "c.service", "x.service"]);
+        let all = ["a.service", "b.service", "c.service", "x.service"];
+        let t = plan(
+            &g,
+            &snapshot(&all),
+            "a.service",
+            JobType::Restart,
+            JobMode::Replace,
+        );
+        assert_eq!(
+            order(&t),
+            [
+                "a.service < x.service",
+                "b.service < a.service",
+                "c.service < b.service"
+            ]
+        );
+        // The end of the chain: nothing to restart besides.
+        let t = plan(
+            &g,
+            &snapshot(&["a.service", "b.service"]),
+            "c.service",
+            JobType::Restart,
+            JobMode::Replace,
+        );
+        assert_eq!(jobs(&t), ["c.service restart!"]);
     }
 
     #[test]
@@ -2229,7 +2355,7 @@ mod tests {
         );
         assert_eq!(
             jobs(&plan(&g, &down, "no-stop.service", ty, JobMode::Replace)),
-            ["no-stop.service reload-or-restart!"]
+            ["no-stop.service start!"]
         );
         // One that can't reload is a restart, which either refuses.
         let plain = Units::new(&[(
@@ -2536,7 +2662,13 @@ mod tests {
                 .iter()
                 .map(|u| format!("{u} {as_ty}{}", if required { "!" } else { "" }))
                 .collect();
-            expected.push(format!("hub.service {ty}!"));
+            // Down, a reload-or-restart is planned as the start it is.
+            let anchor = if ty == JobType::ReloadOrRestart && !hub_up {
+                JobType::Start
+            } else {
+                ty
+            };
+            expected.push(format!("hub.service {anchor}!"));
             expected.sort();
             assert_eq!(
                 jobs(&t),
