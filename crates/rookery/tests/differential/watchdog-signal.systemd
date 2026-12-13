@@ -1,0 +1,5 @@
+checkpoint 1
+job term.service start done
+order 1 got-term
+order 2 term.service stop-post watchdog exited 0
+state term.service failed failed watchdog 0

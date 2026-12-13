@@ -1,0 +1,33 @@
+# The watchdog runs from the start-post state: a service whose ExecStartPost= takes longer than
+# WatchdogSec= fails its start with result watchdog, and no service that starts with a watchdog
+# of 0 does.
+--- slow.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=simple
+WatchdogSec=500ms
+TimeoutAbortSec=300ms
+TimeoutStopSec=5s
+ExecStart=/bin/sh -c 'trap "" ABRT; exec sleep 300'
+ExecStartPost=/bin/sh -c 'trap "" ABRT; echo "%n post" >> @LOG@; exec sleep 5'
+ExecStopPost=/bin/sh -c 'echo "%n stop-post $$SERVICE_RESULT" >> @LOG@'
+--- off.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=simple
+WatchdogSec=0
+ExecStart=/bin/sh -c 'trap "" ABRT; exec sleep 300'
+ExecStartPost=/bin/sh -c 'sleep 1'
+--- script
+start slow.service
+start off.service
+settle
+checkpoint
+sleep 1500
+stop off.service
+settle
+checkpoint

@@ -1,0 +1,20 @@
+# A reload doesn't start the watchdog over, and the watchdog still runs while ExecReload= does:
+# one that runs out then ends the reload and the service.
+--- reloading.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=simple
+WatchdogSec=1s
+TimeoutAbortSec=300ms
+TimeoutStopSec=5s
+ExecStart=/bin/sh -c 'trap "" ABRT; exec sleep 300'
+ExecReload=/bin/sh -c 'trap "" ABRT; echo "%n reload" >> @LOG@; exec sleep 5'
+--- script
+start reloading.service
+checkpoint
+reload reloading.service
+settle
+sleep 1000
+checkpoint

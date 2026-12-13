@@ -365,9 +365,14 @@ pub struct ServiceConfig {
     /// `None` is `infinity`.
     pub timeout_start: Option<Duration>,
     pub timeout_stop: Option<Duration>,
+    /// `TimeoutAbortSec=`: how long a service killed for missing its watchdog has to end, as
+    /// `TimeoutStopSec=` unless set. `None` is `infinity`.
+    pub timeout_abort: Option<Duration>,
     /// `RuntimeMaxSec=`: how long the service may run once started. Only `infinity` turns it off;
     /// `0` is taken as written (systemd parses it as a plain time span, unlike `TimeoutSec=`).
     pub runtime_max: Option<Duration>,
+    /// `WatchdogSec=`: how often the service must send `WATCHDOG=1`; `None` for none (`0` and
+    /// `infinity`).
     pub watchdog: Option<Duration>,
     /// `StartLimitIntervalSec=` and `StartLimitBurst=` (in `[Unit]`, or under their old names
     /// `StartLimitInterval=` and `StartLimitBurst=` in `[Service]`, as before).
@@ -387,6 +392,7 @@ pub struct ServiceConfig {
     pub kill_signal: i32,
     pub restart_kill_signal: Option<i32>,
     pub final_kill_signal: i32,
+    pub watchdog_signal: i32,
     pub reload_signal: i32,
     pub send_sigkill: bool,
     pub send_sighup: bool,
@@ -455,6 +461,7 @@ pub fn can_reload(unit: &LoadedUnit) -> bool {
 
 const SIGHUP: i32 = 1;
 const SIGINT: i32 = 2;
+const SIGABRT: i32 = 6;
 const SIGKILL: i32 = 9;
 const SIGTERM: i32 = 15;
 const SIGPIPE: i32 = 13;
@@ -846,6 +853,12 @@ impl<'a> Reader<'a> {
             .unwrap_or(Some(DEFAULT_TIMEOUT))
             .filter(|d| !d.is_zero());
 
+        // `TimeoutAbortSec=` falls back to the stop timeout, the one given or the default.
+        let timeout_abort = self
+            .span("TimeoutAbortSec")
+            .unwrap_or(timeout_stop)
+            .filter(|d| !d.is_zero());
+
         let pid_file = self
             .value("PIDFile")
             .map(str::to_string)
@@ -953,6 +966,7 @@ impl<'a> Reader<'a> {
                 .map_or(DEFAULT_RESTART_SEC, |s| s.unwrap_or(Duration::MAX)),
             timeout_start,
             timeout_stop,
+            timeout_abort,
             runtime_max: self.span("RuntimeMaxSec").unwrap_or(None),
             watchdog,
             start_limit,
@@ -990,6 +1004,7 @@ impl<'a> Reader<'a> {
                 .is_some()
                 .then(|| self.signal("RestartKillSignal", SIGTERM)),
             final_kill_signal: self.signal("FinalKillSignal", SIGKILL),
+            watchdog_signal: self.signal("WatchdogSignal", SIGABRT),
             reload_signal: self.signal("ReloadSignal", SIGHUP),
             send_sigkill: self.bool("SendSIGKILL", true),
             send_sighup: self.bool("SendSIGHUP", false),
@@ -1091,6 +1106,33 @@ mod tests {
     }
 
     #[test]
+    fn the_abort_timeout_and_the_watchdog_signal() {
+        // `TimeoutAbortSec=` is `TimeoutStopSec=`'s unless set, whichever of its spellings; `0`
+        // and `infinity` are none.
+        let c = ok("[Service]\nExecStart=/a\n");
+        assert_eq!(c.timeout_abort, Some(Duration::from_secs(90)));
+        assert_eq!(c.watchdog_signal, 6);
+        let c = ok("[Service]\nExecStart=/a\nTimeoutStopSec=7\n");
+        assert_eq!(c.timeout_abort, Some(Duration::from_secs(7)));
+        let c = ok("[Service]\nExecStart=/a\nTimeoutSec=9\n");
+        assert_eq!(c.timeout_abort, Some(Duration::from_secs(9)));
+        let c = ok("[Service]\nExecStart=/a\nTimeoutStopSec=7\nTimeoutAbortSec=3\nWatchdogSignal=SIGTERM\n");
+        assert_eq!(c.timeout_abort, Some(Duration::from_secs(3)));
+        assert_eq!(c.timeout_stop, Some(Duration::from_secs(7)));
+        assert_eq!(c.watchdog_signal, 15);
+        for v in ["0", "infinity"] {
+            let c = ok(&format!("[Service]\nExecStart=/a\nTimeoutAbortSec={v}\n"));
+            assert_eq!(c.timeout_abort, None, "{v}");
+        }
+        let (c, warnings) = read(
+            "a.service",
+            "[Service]\nExecStart=/a\nWatchdogSignal=SIGNOPE\n",
+        );
+        assert_eq!(c.watchdog_signal, 6);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
     fn type_defaults_and_timeouts() {
         let c = ok("[Service]\n");
         assert_eq!(c.service_type, ServiceType::Oneshot);
@@ -1111,6 +1153,15 @@ mod tests {
         assert_eq!(c.notify_access, NotifyAccess::Main);
         assert_eq!(c.runtime_max, Some(Duration::from_secs(3600)));
         assert_eq!(c.restart_sec, Duration::from_secs(2));
+        // `WatchdogSec=` of `0` and `infinity` is none.
+        for v in ["0", "infinity"] {
+            let c = ok(&format!("[Service]\nExecStart=/a\nWatchdogSec={v}\n"));
+            assert_eq!(
+                (c.watchdog, c.notify_access),
+                (None, NotifyAccess::None),
+                "{v}"
+            );
+        }
         for (v, t) in [
             ("simple", ServiceType::Simple),
             ("exec", ServiceType::Exec),

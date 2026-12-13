@@ -75,10 +75,8 @@ fn unsupported_value(section: &str, key: &str, value: &str) -> Option<&'static s
             "Unit" | "Service",
             "JobTimeoutAction" | "StartLimitAction" | "FailureAction" | "SuccessAction",
         ) if !value.is_empty() && value != "none" => Some(NO_ACTIONS),
-        // Read, but not acted on yet; `0` (and for the watchdog, `infinity`) asks for nothing.
-        ("Service", "WatchdogSec" | "RuntimeRandomizedExtraSec")
-            if !matches!(value, "" | "0" | "infinity") =>
-        {
+        // Read, but not acted on yet; `0` (and `infinity`) asks for nothing.
+        ("Service", "RuntimeRandomizedExtraSec") if !matches!(value, "" | "0" | "infinity") => {
             Some(PLANNED)
         }
         // The modes `systemd.unit(5)` lists for these; the executor falls back to `replace` for
@@ -591,10 +589,7 @@ mod tests {
         );
         assert_eq!(
             lines("b.service"),
-            [
-                "b.service: ignoring WatchdogSec=30 (not implemented yet)",
-                "b.service: ignoring RuntimeRandomizedExtraSec=1min (not implemented yet)",
-            ]
+            ["b.service: ignoring RuntimeRandomizedExtraSec=1min (not implemented yet)"]
         );
     }
 }

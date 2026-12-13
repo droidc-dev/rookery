@@ -431,8 +431,16 @@ impl Runner {
                     } else {
                         Vec::new()
                     };
+                    // `ExecStart=` is the one command with a watchdog to tell of: the only
+                    // command that runs in the `start` state.
+                    let watchdog_usec = if service.state() == SubState::Start {
+                        service.watchdog()
+                    } else {
+                        None
+                    };
                     let ctx = ExecContext {
                         listen_fds,
+                        watchdog_usec,
                         scope: self.scope,
                         manager_environment: self.manager_environment.clone(),
                         process_environment: self.process_environment.clone(),

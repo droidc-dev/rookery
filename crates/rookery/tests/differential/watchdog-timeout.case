@@ -1,0 +1,28 @@
+# WatchdogSec= with a service that never pings: the service is signalled with WatchdogSignal=
+# (SIGABRT, ignored here so the case dumps no core), killed once TimeoutAbortSec= is up, and fails
+# with result watchdog. ExecStop= doesn't run, ExecStopPost= does and sees the result; $WATCHDOG_USEC
+# and $WATCHDOG_PID are the main process's own. A start job of the failed service runs the watchdog
+# again, and a stop job ends the new run as any other, with ExecStop=.
+--- dog.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=simple
+WatchdogSec=500ms
+TimeoutAbortSec=300ms
+TimeoutStopSec=5s
+ExecStart=/bin/sh -c 'trap "" ABRT; [ "$$WATCHDOG_PID" = "$$$$" ] && echo "%n pid ok $$WATCHDOG_USEC" >> @LOG@; exec sleep 300'
+ExecStop=/bin/sh -c 'echo "%n stop" >> @LOG@'
+ExecStopPost=/bin/sh -c 'echo "%n stop-post $$SERVICE_RESULT $$EXIT_CODE $$EXIT_STATUS" >> @LOG@'
+--- script
+start dog.service
+sleep 300
+checkpoint
+sleep 2500
+checkpoint
+start dog.service
+sleep 300
+stop dog.service
+settle
+checkpoint

@@ -32,3 +32,7 @@ pidfile-foreign 2 + state foreign.service failed failed timeout 0 # by design: o
 pidfile-foreign 2 - state foreign.service inactive dead success 0 # by design: only the unit's own processes
 pidfile-foreign 2 + state other.service active running success 0 # by design: only the unit's own processes
 pidfile-foreign 2 - state other.service inactive dead success 0 # by design: only the unit's own processes
+
+# A reload job the watchdog interrupts: systemd cancels it (`systemctl` says "Job canceled") and
+# journals no result, while the executor only ends a job as done or failed (#66).
+watchdog-reload 2 + job reloading.service reload failed # #66

@@ -1,0 +1,11 @@
+checkpoint 1
+job off.service start done
+job slow.service start failed
+order 1 slow.service post
+order 2 slow.service stop-post watchdog
+state off.service active running success 0
+state slow.service failed failed watchdog 0
+checkpoint 2
+job off.service stop done
+state off.service inactive dead success 0
+state slow.service failed failed watchdog 0
