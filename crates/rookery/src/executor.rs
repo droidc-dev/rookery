@@ -2774,6 +2774,81 @@ mod tests {
         );
     }
 
+    /// A restart's start half fails what requires the unit and waits for it to start: r's
+    /// restart, its own start half waiting, ends `dependency` and leaves r down
+    /// (`tests/differential/restart-order-failed.case`). Its stop half, still to come when
+    /// systemd's job is a restart, isn't failed that way.
+    #[test]
+    fn a_restart_whose_start_half_fails_fails_what_requires_the_unit() {
+        let mut t = units(&[
+            (
+                "b.service",
+                "[Service]\nExecStartPre=/bin/pre\nExecStart=/bin/b\n",
+            ),
+            (
+                "r.service",
+                "Requires=b.service\nAfter=b.service\n[Service]\nExecStart=/bin/r\n",
+            ),
+        ]);
+        t.request("r.service", JobType::Start);
+        t.spawned("b.service", Role::Control, 9);
+        t.exit("b.service", 9, 0);
+        t.spawned("b.service", Role::Main, 10);
+        t.spawned("r.service", Role::Main, 11);
+        assert_eq!(t.state("r.service"), "active");
+        t.request("b.service", JobType::Restart);
+        assert!(!t.ex.jobs[&n("r.service")].brings_up());
+        t.exit("r.service", 11, 0);
+        assert!(t.ex.jobs[&n("r.service")].brings_up());
+        t.exit("b.service", 10, 0);
+        t.spawned("b.service", Role::Control, 12);
+        let e = t.exit("b.service", 12, 1);
+        assert!(e.contains(&"b.service restart failed".to_string()), "{e:?}");
+        assert!(
+            e.contains(&"r.service restart dependency".to_string()),
+            "{e:?}"
+        );
+        assert!(!e.iter().any(|e| e.contains("spawn")), "{e:?}");
+        assert_eq!(t.state("r.service"), "inactive");
+        assert_eq!(t.state("b.service"), "failed");
+    }
+
+    /// A restart of a unit whose restart is on its start half runs again from its stop half, as
+    /// systemd re-runs the start job the restart turned into, merged into a restart; one on its
+    /// stop half joins it.
+    #[test]
+    fn a_restart_during_a_restarts_start_half_runs_it_again() {
+        let mut t = units(&[(
+            "a.service",
+            "[Service]\nExecStartPre=/bin/pre\nExecStart=/bin/a\n",
+        )]);
+        t.request("a.service", JobType::Start);
+        t.spawned("a.service", Role::Control, 9);
+        t.exit("a.service", 9, 0);
+        t.spawned("a.service", Role::Main, 10);
+        t.request("a.service", JobType::Restart);
+        let id = t.job_id("a.service");
+        // On its stop half: joined.
+        assert_eq!(t.request("a.service", JobType::Restart), [] as [String; 0]);
+        assert_eq!(t.ex.jobs().len(), 1);
+        let e = t.exit("a.service", 10, 0);
+        assert_eq!(e.last().unwrap(), "a.service spawn Control /bin/pre");
+        // On its start half: run again, stopping that start.
+        t.spawned("a.service", Role::Control, 11);
+        assert_eq!(
+            t.request("a.service", JobType::Restart),
+            ["a.service kill Unit 15", "a.service kill Unit 18"]
+        );
+        assert_eq!(t.job_id("a.service"), id);
+        assert_eq!(t.ex.jobs().len(), 1);
+        let e = t.exit("a.service", 11, 1);
+        assert_eq!(e.last().unwrap(), "a.service spawn Control /bin/pre");
+        t.spawned("a.service", Role::Control, 12);
+        t.exit("a.service", 12, 0);
+        let e = t.spawned("a.service", Role::Main, 13);
+        assert_eq!(e.last().unwrap(), "a.service restart done");
+    }
+
     /// Ordered the other way (r.service before b.service, which it requires), b stops first, then
     /// r; r starts first, then b (`tests/differential/restart-order-before.case`).
     #[test]
