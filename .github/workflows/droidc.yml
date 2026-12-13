@@ -1,0 +1,110 @@
+name: droidc
+
+# Cross-repository check: builds droidc against this repository's checkout and runs its unit tests,
+# so a rookery change that breaks droidc shows up before droidc's pin is bumped (droidc-dev/rookery#29).
+#
+# - Nightly: droidc's main against this repository's main.
+# - Manual: run it from the Actions tab (workflow_dispatch) on any branch; `droidc_ref` picks the
+#   droidc branch, tag or commit to build.
+# - Pull request: add the `test-droidc` label to run droidc's tests against the PR's merge result.
+#   This is `pull_request`, not `pull_request_target`: the PR's code runs with a read-only token and
+#   no secrets, and a fork's PR gets the same. Only a maintainer can add the label.
+#
+# droidc consumes rookery as a git dependency pinned by rev. The `[patch]` given to cargo with
+# --config replaces that source with this checkout without editing droidc's manifest (droidc's README,
+# "Working on rookery alongside droidc"). The patch rewrites droidc's Cargo.lock in the throwaway
+# checkout, so there is no --locked.
+#
+# Report-only, like the mutants and Android jobs in nightly.yml: a failure goes to the job summary
+# and a warning, and fails the job only when ENFORCE is "true". Not run: droidc's integration tests
+# that need the host (host-link, user manager), only `cargo build` and `cargo test -p droidc --lib`.
+on:
+  schedule:
+    - cron: "47 7 * * *" # 07:47 UTC, after nightly.yml
+  workflow_dispatch:
+    inputs:
+      droidc_ref:
+        description: droidc branch, tag or commit to build
+        default: main
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: droidc-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  ENFORCE: "false"
+
+jobs:
+  droidc:
+    name: Build and test droidc against this rookery
+    # A pull request opts in with the label; every other trigger runs.
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'test-droidc')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DROIDC_REF: ${{ inputs.droidc_ref || 'main' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: rookery
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: droidc-dev/droidc
+          ref: ${{ env.DROIDC_REF }}
+          path: droidc
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: droidc
+      # The runtime tools droidc's own CI installs for its unit tests: proot for the sandbox round
+      # trip, PipeWire and dbus-broker for the tests that start them privately.
+      - name: Install the tools droidc's unit tests use
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y proot pipewire pipewire-bin wireplumber dbus-daemon dbus-broker \
+            gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base
+      - name: Check that cargo uses this checkout of rookery
+        working-directory: droidc
+        run: |
+          set -euo pipefail
+          {
+            echo "### droidc against this rookery"
+            echo
+            echo "- rookery: \`$GITHUB_REPOSITORY\` at \`$GITHUB_SHA\`"
+            echo "- droidc: \`$DROIDC_REF\` at \`$(git rev-parse HEAD)\`"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          cargo tree -p droidc -i rookery \
+            --config "patch.\"https://github.com/droidc-dev/rookery\".rookery.path=\"$GITHUB_WORKSPACE/rookery/crates/rookery\"" \
+            | tee tree.txt
+          # The line for rookery names the path it was built from: a git source here means the patch
+          # did not apply, and the run would only test droidc's own pin.
+          grep -q "($GITHUB_WORKSPACE/rookery/crates/rookery)" tree.txt
+      - name: cargo build and cargo test -p droidc --lib
+        id: test
+        working-directory: droidc
+        continue-on-error: ${{ env.ENFORCE != 'true' }}
+        run: |
+          set -euo pipefail
+          # Only the patch is passed per command, as droidc's README describes; the path is absolute
+          # because the working directory is droidc's.
+          patch=(--config "patch.\"https://github.com/droidc-dev/rookery\".rookery.path=\"$GITHUB_WORKSPACE/rookery/crates/rookery\"")
+          cargo build -p droidc "${patch[@]}"
+          cargo test -p droidc --lib "${patch[@]}"
+      - name: Summary
+        if: always()
+        env:
+          OUTCOME: ${{ steps.test.outcome }}
+        run: |
+          echo "- result: $OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$OUTCOME" = failure ] && [ "$ENFORCE" != true ]; then
+            echo "::warning::droidc failed to build or pass its unit tests against this rookery (report-only)"
+          fi
