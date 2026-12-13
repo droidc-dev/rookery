@@ -11,6 +11,11 @@ name: nightly
 # - Mutants: report-only. Missed mutants (code whose tests still pass when it changes) go to the job
 #   summary and the uploaded mutants.out; the job stays green unless ENFORCE is "true". Skipped
 #   until there is a Cargo workspace (droidc-dev/rookery#25).
+# - Android: builds the test binaries with the NDK (r27c, API 26, as the `android` job in ci.yml
+#   builds the library) and runs them in an x86_64 Android emulator, to find bionic and Android
+#   regressions here and not after a droidc pin (droidc-dev/rookery#20). Report-only like mutants:
+#   failures go to the job summary and a warning, and fail the job only when ENFORCE is "true".
+#   Skipped until there is a Cargo workspace.
 # - Issues: after a scheduled run, a fuzz crash opens (or comments on) one issue per target, and the
 #   missed mutants are kept in one tracking issue, both labelled `nightly`, so neither depends on
 #   someone reading the run.
@@ -172,6 +177,79 @@ jobs:
         with:
           name: mutants-shard-${{ matrix.shard }}
           path: mutants-shard/mutants.out
+          retention-days: 30
+
+  android:
+    name: Tests in an Android emulator (x86_64)
+    needs: detect
+    if: needs.detect.outputs.cargo == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: android-tests
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+        id: ndk
+        with:
+          ndk-version: r27c
+      - run: cargo install cargo-ndk --locked
+      - name: Build the test binaries
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          cargo ndk -t x86_64 --platform 26 test --workspace --no-run --message-format=json > build.json
+          jq -R -r 'fromjson? | select(.executable != null and .profile.test == true) | .executable' build.json | sort -u > test-bins.txt
+          echo "Test binaries:"; cat test-bins.txt
+          [ -s test-bins.txt ]
+      # The emulator needs /dev/kvm, which the runner has but only root may use by default.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      # google_apis (not google_apis_playstore) images let adbd run as root, like the shell user a
+      # developer has; an app's seccomp filter and uid are not reproduced here (the emulator runs
+      # the tests as root or shell, not as an untrusted app), so this finds bionic and kernel
+      # differences, not app-sandbox ones.
+      - name: Run the tests in the emulator
+        id: emulator
+        continue-on-error: ${{ env.ENFORCE != 'true' }}
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 30
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          script: bash .github/scripts/android-tests.sh test-bins.txt
+      - name: Summary
+        if: always()
+        env:
+          OUTCOME: ${{ steps.emulator.outcome }}
+        run: |
+          {
+            echo "### Tests in an Android emulator (x86_64, API 30)"
+            echo
+            echo '```'
+            cat android-logs/summary.txt 2>/dev/null || echo "no summary (the emulator did not run the tests)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$OUTCOME" != success ] && [ "$ENFORCE" != true ]; then
+            echo "::warning::the tests failed or did not run in the Android emulator (report-only)"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: android-test-logs
+          path: android-logs/
+          if-no-files-found: ignore
           retention-days: 30
 
   issues:
