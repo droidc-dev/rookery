@@ -1,0 +1,69 @@
+checkpoint 1
+job daemon.service start done
+order 1 daemon.service start
+state bound.service inactive dead success 0
+state daemon.service active running success 0
+state failhook.service inactive dead success 0
+state okhook.service inactive dead success 0
+state plain.service inactive dead success 0
+state selfhook.service inactive dead success 0
+state selfstop.service inactive dead success 0
+state t.target inactive dead
+checkpoint 2
+job daemon.service restart done
+job failhook.service start done
+order 2 failhook.service run
+order 3 daemon.service start
+state bound.service inactive dead success 0
+state daemon.service active running success 0
+state failhook.service inactive dead success 0
+state okhook.service inactive dead success 0
+state plain.service inactive dead success 0
+state selfhook.service inactive dead success 0
+state selfstop.service inactive dead success 0
+state t.target inactive dead
+checkpoint 3
+job okhook.service start done
+job t.target restart done
+job t.target start done
+order 4 okhook.service run
+state bound.service inactive dead success 0
+state daemon.service active running success 0
+state failhook.service inactive dead success 0
+state okhook.service inactive dead success 0
+state plain.service inactive dead success 0
+state selfhook.service inactive dead success 0
+state selfstop.service inactive dead success 0
+state t.target active active
+checkpoint 4
+job bound.service restart done
+job bound.service start done
+job plain.service restart done
+job plain.service start done
+order 5 plain.service start
+order 6 bound.service start
+order 7 plain.service start
+order 8 bound.service start
+state bound.service active running success 0
+state daemon.service active running success 0
+state failhook.service inactive dead success 0
+state okhook.service inactive dead success 0
+state plain.service active running success 0
+state selfhook.service inactive dead success 0
+state selfstop.service inactive dead success 0
+state t.target active active
+checkpoint 5
+job selfhook.service start done
+job selfstop.service start done
+order 9 selfstop.service run
+order 10 selfhook.service run
+order 11 selfstop.service run
+order 12 selfhook.service run
+state bound.service active running success 0
+state daemon.service active running success 0
+state failhook.service inactive dead success 0
+state okhook.service inactive dead success 0
+state plain.service active running success 0
+state selfhook.service inactive dead success 0
+state selfstop.service inactive dead success 0
+state t.target active active

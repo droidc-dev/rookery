@@ -11,9 +11,10 @@
 //! `Result`). [`Service::reload`] runs `ExecReload=` (and for `Type=notify-reload` sends
 //! `ReloadSignal=` and waits for `READY=1`) under `TimeoutStartSec=`; a reload that fails or runs
 //! late fails the job and the service runs on. [`Service::restart`] stops with
-//! `RestartKillSignal=` and starts again without passing through inactive. Every start, automatic
+//! `RestartKillSignal=` and starts again from there; it passes through inactive or failed on the
+//! way without stopping in it, which [`Service::take_passed_down`] reports. Every start, automatic
 //! restarts included, counts against `StartLimitBurst=`; past it the service fails with
-//! `start-limit-hit`. [`Service::reset_failed`] forgets the count, and so does
+//! `start-limit-hit`. A start or restart job zeroes `NRestarts`; an automatic restart counts one. [`Service::reset_failed`] forgets the count, and so does
 //! [`Service::collect`], which the executor calls where systemd would unload the unit (an
 //! inactive service nothing keeps loaded starts afresh each time). `RuntimeMaxSec=` stops a
 //! service that has run too long, with `timeout`. Not here yet: the watchdog, `ExitType=cgroup`,
@@ -278,6 +279,9 @@ pub struct Service {
     running_since: Option<Instant>,
     status: Option<String>,
     restarts: u32,
+    /// The service went down on its way from stopping straight to starting (a restart, or a start
+    /// that waited for it to stop): `inactive` or `failed`, until [`Service::take_passed_down`].
+    passed_down: Option<ActiveState>,
     actions: Vec<Action>,
 }
 
@@ -309,6 +313,7 @@ impl Service {
             running_since: None,
             status: None,
             restarts: 0,
+            passed_down: None,
             actions: Vec::new(),
         }
     }
@@ -361,6 +366,14 @@ impl Service {
         self.restarts
     }
 
+    /// Whether the service passed through `inactive` or `failed` since the last call, and which:
+    /// a restart job, or a start job that waited for the service to stop on its own, takes it
+    /// from stopping straight to starting, but it goes down in between as in systemd, which other
+    /// units react to (`OnSuccess=`, `OnFailure=`).
+    pub fn take_passed_down(&mut self) -> Option<ActiveState> {
+        self.passed_down.take()
+    }
+
     /// How often a start began, by a start job or an automatic restart: a new activation, which
     /// gets a new `$INVOCATION_ID`, each time it changes.
     #[must_use]
@@ -375,9 +388,13 @@ impl Service {
     /// a start while a stop job runs is not expected and does nothing.
     pub fn start(&mut self, now: Instant) -> Vec<Action> {
         match self.state {
-            SubState::Dead | SubState::Failed | SubState::AutoRestart => {
+            SubState::Dead | SubState::Failed => {
                 self.job = Some(Job::Start);
-                self.begin(now);
+                self.begin(now, true);
+            }
+            SubState::AutoRestart => {
+                self.job = Some(Job::Start);
+                self.begin(now, false);
             }
             SubState::Running
             | SubState::Exited
@@ -440,8 +457,9 @@ impl Service {
     /// Restarts the service, as a restart job: stops it, signalling with `RestartKillSignal=`, and
     /// starts it again under a new activation; the job ends when that start does. A service that is
     /// down is just started, and one already stopping on its own starts once stopped. The stop
-    /// passes from deactivating straight to activating, never through inactive, and doesn't
-    /// count as the service stopping on its own (no `Restart=`).
+    /// passes from deactivating straight to activating, through inactive or failed only in passing
+    /// ([`Service::take_passed_down`]), and doesn't count as the service stopping on its own (no
+    /// `Restart=`).
     pub fn restart(&mut self, now: Instant) -> Vec<Action> {
         match self.state {
             SubState::Dead | SubState::Failed | SubState::AutoRestart => return self.start(now),
@@ -757,7 +775,7 @@ impl Service {
             }
             SubState::AutoRestart => {
                 self.restarts += 1;
-                self.begin(now);
+                self.begin(now, false);
             }
             _ => {}
         }
@@ -799,8 +817,10 @@ impl Service {
     /// Starts an activation, from a start job, a restart or an automatic restart, unless
     /// `StartLimitBurst=` starts have begun within `StartLimitIntervalSec=`: then the service fails
     /// with `start-limit-hit`, and doesn't restart on its own. (The executor has checked
-    /// `Condition*=` by now, so a start they rule out isn't counted, as in systemd.)
-    fn begin(&mut self, now: Instant) {
+    /// `Condition*=` by now, so a start they rule out isn't counted, as in systemd.) A start a job
+    /// asked for (`manual`) zeroes `NRestarts`, once past the limit, as systemd's does: of a
+    /// service that stays loaded, a manual start or restart, not a start of one already up.
+    fn begin(&mut self, now: Instant, manual: bool) {
         if !self.start_counter.allow(self.config.start_limit, now) {
             self.start_limit_hits += 1;
             self.result = ServiceResult::StartLimitHit;
@@ -809,6 +829,9 @@ impl Service {
             self.set_deadline(None);
             self.finish_job(JobResult::Failed);
             return;
+        }
+        if manual {
+            self.restarts = 0;
         }
         self.activations += 1;
         self.running_since = None;
@@ -1220,7 +1243,12 @@ impl Service {
         // A start job waited for this stop: it starts now, rather than the service restarting
         // on its own or staying down.
         if std::mem::take(&mut self.start_queued) {
-            self.begin(now);
+            self.passed_down = Some(if self.result == ServiceResult::Success {
+                ActiveState::Inactive
+            } else {
+                ActiveState::Failed
+            });
+            self.begin(now, true);
             return;
         }
         let failed = self.result != ServiceResult::Success;
@@ -2407,6 +2435,96 @@ mod tests {
             t.gone();
         }
         assert_eq!(t.state(), "dead");
+    }
+
+    /// Fails `pid` and lets it restart on its own, as `pid + 1`: `NRestarts` counts one.
+    fn restart_on_its_own(t: &mut T, pid: u32, secs: f64) {
+        t.exit(pid, 1);
+        t.gone();
+        assert_eq!(t.state(), "auto-restart");
+        t.timer(secs);
+        t.spawned(Role::Main, pid + 1);
+        assert_eq!(t.state(), "running");
+    }
+
+    /// systemd zeroes `NRestarts` when a start or restart job starts the service, not on an
+    /// automatic restart or a start of a service already running (`tests/differential/
+    /// nrestarts.case`, #45; a start the start limit refuses leaves it too, see
+    /// `automatic_restarts_count_against_the_start_limit`).
+    #[test]
+    fn start_and_restart_jobs_zero_nrestarts() {
+        let mut t = service("ExecStart=/bin/main\nRestart=on-failure\nStartLimitInterval=0\n");
+        t.up(100);
+        restart_on_its_own(&mut t, 100, 1.0);
+        restart_on_its_own(&mut t, 101, 2.0);
+        assert_eq!(t.service.restarts(), 2);
+        // Already running: nothing starts, the count stays.
+        assert_eq!(t.start(), ["job Done"]);
+        assert_eq!(t.service.restarts(), 2);
+        // A restart starts it again.
+        t.restart();
+        t.killed(102, 15);
+        t.gone();
+        assert_eq!(t.state(), "start");
+        assert_eq!(t.service.restarts(), 0);
+        assert_eq!(t.service.take_passed_down(), Some(ActiveState::Inactive));
+        t.spawned(Role::Main, 103);
+        restart_on_its_own(&mut t, 103, 3.0);
+        assert_eq!(t.service.restarts(), 1);
+        // A stop keeps it, the next start zeroes it.
+        t.stop();
+        t.killed(104, 15);
+        t.gone();
+        assert_eq!(t.state(), "dead");
+        assert_eq!(t.service.restarts(), 1);
+        t.start();
+        assert_eq!(t.service.restarts(), 0);
+        t.spawned(Role::Main, 105);
+        restart_on_its_own(&mut t, 105, 4.0);
+        // A start that waits for the service to stop on its own zeroes it once it starts, after
+        // passing through inactive.
+        t.exit(106, 0);
+        assert_eq!(t.state(), "stop-sigterm");
+        t.start();
+        assert_eq!(t.service.restarts(), 1);
+        assert_eq!(t.service.take_passed_down(), None);
+        t.gone();
+        assert_eq!(t.state(), "start");
+        assert_eq!(t.service.restarts(), 0);
+        assert_eq!(t.service.take_passed_down(), Some(ActiveState::Inactive));
+        assert_eq!(t.service.take_passed_down(), None);
+    }
+
+    /// A restart passes through inactive, or failed if the stop fails, without stopping there.
+    #[test]
+    fn a_restart_passes_through_inactive_or_failed() {
+        let mut t = service("ExecStart=/bin/main\nExecStop=/bin/stop\n");
+        t.up(100);
+        t.restart();
+        t.spawned(Role::Control, 101);
+        t.exit(101, 0);
+        t.killed(100, 15);
+        t.gone();
+        assert_eq!(t.state(), "start");
+        assert_eq!(t.service.take_passed_down(), Some(ActiveState::Inactive));
+        t.spawned(Role::Main, 102);
+        t.restart();
+        t.spawned(Role::Control, 103);
+        t.exit(103, 1);
+        t.killed(102, 15);
+        t.gone();
+        assert_eq!(t.state(), "start");
+        assert_eq!(t.service.take_passed_down(), Some(ActiveState::Failed));
+        assert_eq!(t.service.result(), ServiceResult::Success);
+        // A plain stop goes down for real: nothing passed.
+        t.spawned(Role::Main, 104);
+        t.stop();
+        t.spawned(Role::Control, 105);
+        t.exit(105, 0);
+        t.killed(104, 15);
+        t.gone();
+        assert_eq!(t.state(), "dead");
+        assert_eq!(t.service.take_passed_down(), None);
     }
 
     #[test]

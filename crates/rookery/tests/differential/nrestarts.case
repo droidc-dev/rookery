@@ -1,0 +1,57 @@
+# NRestarts after manual jobs on services that stay loaded (holder.target references them, #45).
+# Each fails twice, restarting on its own, and then keeps running: active.service is then started
+# again while active, restarted.service restarted, stopped.service stopped and started.
+--- holder.target
+[Unit]
+DefaultDependencies=no
+After=active.service restarted.service stopped.service
+--- active.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=100ms
+ExecStart=/bin/sh -c 'n=$$(cat @DIR@/%n 2>/dev/null || echo 0); n=$$((n + 1)); echo $$n > @DIR@/%n; echo "%n run $$n" >> @LOG@; [ $$n -ge 3 ] && exec sleep 300; exit 1'
+--- restarted.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=100ms
+ExecStart=/bin/sh -c 'n=$$(cat @DIR@/%n 2>/dev/null || echo 0); n=$$((n + 1)); echo $$n > @DIR@/%n; echo "%n run $$n" >> @LOG@; [ $$n -ge 3 ] && exec sleep 300; exit 1'
+--- stopped.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=100ms
+ExecStart=/bin/sh -c 'n=$$(cat @DIR@/%n 2>/dev/null || echo 0); n=$$((n + 1)); echo $$n > @DIR@/%n; echo "%n run $$n" >> @LOG@; [ $$n -ge 3 ] && exec sleep 300; exit 1'
+--- script
+start holder.target
+settle
+start active.service
+sleep 2000
+checkpoint
+start active.service
+settle
+checkpoint
+start restarted.service
+sleep 2000
+checkpoint
+restart restarted.service
+settle
+checkpoint
+start stopped.service
+sleep 2000
+stop stopped.service
+settle
+checkpoint
+start stopped.service
+settle
+checkpoint
