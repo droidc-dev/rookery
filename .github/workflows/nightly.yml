@@ -205,12 +205,11 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
-          cargo ndk -t x86_64 --platform 26 build --workspace --tests
-          # cargo-ndk (v4) has its own `test` that is not `cargo test --no-run`, so build with --tests, and
-          # so take the test executables from deps/: every ELF file without an extension.
-          find target -maxdepth 3 -type d | head -30
-          find target/x86_64-linux-android/debug/deps -maxdepth 1 -type f ! -name '*.*' -print0 \
-            | xargs -0 file | grep -F 'ELF 64-bit' | cut -d: -f1 | sort -u > test-bins.txt
+          # cargo-ndk's own `test` subcommand is not `cargo test --no-run`, and cargo's newer
+          # build-dir layout no longer keeps executables in deps/, so ask cargo where they are.
+          cargo ndk -t x86_64 --platform 26 build --workspace --tests --message-format=json > build.json
+          jq -R -r 'fromjson? | select(.executable != null and .profile.test == true) | .executable' build.json \
+            | sort -u > test-bins.txt
           echo "Test binaries:"; cat test-bins.txt
           [ -s test-bins.txt ]
       # The emulator needs /dev/kvm, which the runner has but only root may use by default.
