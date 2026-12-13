@@ -1,6 +1,8 @@
 # A restart whose start the start limit refuses (#36): limited.service passes through inactive,
 # starting its OnSuccess= unit, and then fails; binder.service, bound to it without ordering, is
-# restarted with it and then stopped, since nothing brings limited.service back.
+# restarted with it and then stopped, since nothing brings limited.service back. limited.service's
+# ExecStop= sleeps so that binder.service is up again first: one still restarting when the unit
+# it is bound to fails is a separate case (#38).
 --- limited.service
 [Unit]
 DefaultDependencies=no
@@ -12,6 +14,7 @@ OnSuccess=hook.service
 Type=simple
 ExecStartPre=/bin/sh -c 'sleep 0.2; echo "%n start" >> @LOG@'
 ExecStart=/bin/sleep 300
+ExecStop=/bin/sleep 0.5
 --- binder.service
 [Unit]
 DefaultDependencies=no
