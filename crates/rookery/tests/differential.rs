@@ -528,7 +528,8 @@ fn records(text: &str) -> Vec<BTreeMap<String, String>> {
 
 /// One `job` line per job of `units` the journal entries finished, skipping those in `done`.
 ///
-/// systemd journals a job's result more than once: a failed job twice, and a restart job once
+/// systemd journals a job's result more than once: a failed job twice (the second time without
+/// `JOB_ID`), and a restart job once
 /// for its stop half (`JOB_TYPE=restart`, `Stopped …`) and once more for its start half, as
 /// `JOB_TYPE=start`. The job's result is the last one under its `JOB_ID`, and its type `restart`
 /// if any entry says so.
@@ -544,6 +545,17 @@ fn job_lines(
             continue;
         };
         if !units.contains(unit.as_str()) {
+            continue;
+        }
+        // The second entry of a failed job ("Job X/start failed with result ...") has no
+        // `JOB_ID`, and says `start` for a restart's start half: it repeats the unit's last job.
+        if rec.get("JOB_ID").is_none()
+            && jobs
+                .iter()
+                .rev()
+                .find(|j| &j.1 == unit)
+                .is_some_and(|j| j.3.is_some() && j.3.as_ref() == rec.get("JOB_RESULT"))
+        {
             continue;
         }
         let id = rec

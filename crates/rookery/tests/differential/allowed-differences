@@ -8,6 +8,7 @@
 # systemd journals no result for a job that finds its unit already in the state it asks for
 # (job_finish_and_invalidate() with already set), and the harness reads systemd's jobs from the journal.
 nrestarts 2 + job active.service start done # by design: not journaled by systemd
+bindsto-inactive 5 + job bound-late.service start done # by design: not journaled by systemd
 # Nor the result of a Requisite= check (a verify-active job).
 bindsto-inactive 4 + job skip.service verify-active failed # by design: not journaled by systemd
 

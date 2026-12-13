@@ -110,3 +110,6 @@ settle
 start requisite-after.service
 settle
 checkpoint
+start bound-late.service
+settle
+checkpoint

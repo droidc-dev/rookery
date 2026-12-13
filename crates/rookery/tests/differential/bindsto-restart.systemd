@@ -1,0 +1,15 @@
+checkpoint 1
+job gate.service start done
+job held.service start done
+order 1 gate.service start
+order 2 held.service start
+state gate.service active exited success 0
+state held.service active running success 0
+state off.service inactive dead success 0
+checkpoint 2
+job gate.service restart done
+job held.service restart dependency
+job off.service start done
+state gate.service inactive dead success 0
+state held.service inactive dead success 0
+state off.service inactive dead success 0
