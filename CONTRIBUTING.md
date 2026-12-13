@@ -48,6 +48,52 @@ touch those builds or add a dependency, run the matching job's commands. CodeQL,
 the PR title and workflow lint (`qa.yml`) and mutation testing on changed lines also run on PRs;
 fuzzing, a full mutation run and the tests in an Android x86_64 emulator (report-only) are nightly; the first two file their findings as `nightly` issues.
 
+## Working with droidc
+
+rookery is the engine; [droidc](https://github.com/droidc-dev/droidc) is the product that ships it.
+droidc depends on this repository as a git dependency pinned by `rev`, so a change here reaches
+droidc only when its pin moves (Renovate opens that PR).
+
+Where an issue belongs:
+
+- **Here:** engine-only work that can be reproduced and tested on plain Linux: the unit loader, the
+  job engine and supervision, `systemd1` and its objects, `sd_notify`, socket activation, timers and
+  paths, transient units, pidfd support, and the differential tests. The engine plan is tracked in
+  the issues here; "Job engine and supervision" in the droidc#129 checklist points at them.
+- **In droidc:** the product tracker
+  [droidc#129](https://github.com/droidc-dev/droidc/issues/129), droidc#305 (portal start limit),
+  droidc#157 (first-boot wiring), the stand-in units for login1, the journal and polkit, and the
+  host-link pieces, since those need droidc's guest, the Android app or the host.
+- If an issue in droidc turns out to be engine-only, move it here (transfer it, or re-file it with a
+  link both ways) and say so on the droidc issue. If an issue here needs the guest or host link,
+  open or link the droidc issue and keep the engine part here. Use one driver per issue on each side.
+- Link the issues to each other (`droidc-dev/droidc#N`, `droidc-dev/rookery#N`), and use
+  `Part of` instead of `Fixes` across repositories, so one merge does not close the other side's issue.
+
+Both repositories use the same triage labels (`priority:`, `complexity:`, `risk:`, `area:`), the
+`approved` label and the merge queue, so an agent works the same way in either. This repository adds
+a few engine labels (`area: engine`, `area: dbus`, `area: android`, `area: ci`, `migration`,
+`tracking`).
+
+### Testing a change against droidc
+
+The `droidc` workflow (`.github/workflows/droidc.yml`) builds droidc's `main` against this
+repository's checkout (a cargo `--config 'patch...'` override, see "Working on rookery alongside
+droidc" in droidc's README) and runs `cargo test -p droidc --lib`:
+
+- every night, report-only like the mutants job;
+- on demand from the Actions tab (`workflow_dispatch`), optionally with another droidc ref;
+- on a pull request that carries the `test-droidc` label. It uses `pull_request` with a read-only
+  token and no secrets. Add the label when a change touches the public API droidc uses
+  (`tests/api.rs`, #46) or the behaviour droidc relies on.
+
+To do the same locally, from a droidc checkout:
+
+```sh
+cargo test -p droidc --lib \
+  --config 'patch."https://github.com/droidc-dev/rookery".rookery.path="../rookery/crates/rookery"'
+```
+
 ## Pull requests
 
 - The PR title must be a [Conventional Commit](https://www.conventionalcommits.org/en/v1.0.0/), such
