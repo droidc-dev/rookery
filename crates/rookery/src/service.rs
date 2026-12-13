@@ -129,6 +129,35 @@ pub enum NotifyAccess {
     All,
 }
 
+/// `FileDescriptorStorePreserve=`: when the descriptors a service stored with `FDSTORE=1` are
+/// released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FdStorePreserve {
+    /// `no`: whenever the service goes down, a restart included.
+    No,
+    /// `yes`: not before the unit is unloaded or cleaned; a stop keeps them.
+    Yes,
+    /// `restart`, the default: kept across `systemctl restart` and `Restart=`, released when the
+    /// service stops or fails for good.
+    Restart,
+}
+
+impl FdStorePreserve {
+    /// A boolean, or `restart`.
+    fn parse(value: &str) -> Option<FdStorePreserve> {
+        if value == "restart" {
+            return Some(FdStorePreserve::Restart);
+        }
+        syntax::parse_bool(value).map(|yes| {
+            if yes {
+                FdStorePreserve::Yes
+            } else {
+                FdStorePreserve::No
+            }
+        })
+    }
+}
+
 /// `KillMode=`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KillMode {
@@ -350,6 +379,10 @@ pub struct ServiceConfig {
     pub restart_prevent_exit_status: ExitStatusSet,
     pub restart_force_exit_status: ExitStatusSet,
     pub notify_access: NotifyAccess,
+    /// `FileDescriptorStoreMax=`: how many descriptors the manager keeps for the service
+    /// (`FDSTORE=1`); `0`, the default, keeps none.
+    pub fd_store_max: usize,
+    pub fd_store_preserve: FdStorePreserve,
     pub kill_mode: KillMode,
     pub kill_signal: i32,
     pub restart_kill_signal: Option<i32>,
@@ -573,6 +606,17 @@ impl<'a> Reader<'a> {
                 default
             }),
         }
+    }
+
+    /// `FileDescriptorStoreMax=`: a plain unsigned number.
+    fn fd_store_max(&mut self) -> usize {
+        let Some(value) = self.value("FileDescriptorStoreMax") else {
+            return 0;
+        };
+        value.trim().parse().unwrap_or_else(|_| {
+            self.warn("FileDescriptorStoreMax", value, "not a number, ignored");
+            0
+        })
     }
 
     fn span(&mut self, key: &str) -> Option<Option<Duration>> {
@@ -866,8 +910,10 @@ impl<'a> Reader<'a> {
             .span("WatchdogSec")
             .unwrap_or(None)
             .filter(|d| !d.is_zero());
-        // `main` for the notify types or with a watchdog, else `none` (`systemd.service(5)`).
-        let default_access = if service_type.notifies() || watchdog.is_some() {
+        let fd_store_max = self.fd_store_max();
+        // `main` for the notify types, with a watchdog or with a descriptor store, else `none`
+        // (`systemd.service(5)`).
+        let default_access = if service_type.notifies() || watchdog.is_some() || fd_store_max > 0 {
             NotifyAccess::Main
         } else {
             NotifyAccess::None
@@ -923,6 +969,12 @@ impl<'a> Reader<'a> {
                     _ => return None,
                 })
             }),
+            fd_store_max,
+            fd_store_preserve: self.choice(
+                "FileDescriptorStorePreserve",
+                FdStorePreserve::Restart,
+                FdStorePreserve::parse,
+            ),
             kill_mode: self.choice("KillMode", KillMode::ControlGroup, |v| {
                 Some(match v {
                     "control-group" => KillMode::ControlGroup,
@@ -1140,6 +1192,50 @@ mod tests {
         assert_eq!(
             warned("[Service]\nExecStart=/a\nStartLimitBurst=-1\n"),
             ["StartLimitBurst=-1: not a number, ignored"]
+        );
+    }
+
+    #[test]
+    fn a_descriptor_store_makes_main_the_default_notify_access() {
+        let access = |extra: &str| {
+            ok(&format!("[Service]\nType=simple\nExecStart=/a\n{extra}")).notify_access
+        };
+        assert_eq!(access(""), NotifyAccess::None);
+        assert_eq!(access("FileDescriptorStoreMax=0\n"), NotifyAccess::None);
+        assert_eq!(access("FileDescriptorStoreMax=1\n"), NotifyAccess::Main);
+        assert_eq!(
+            access("FileDescriptorStoreMax=1\nNotifyAccess=none\n"),
+            NotifyAccess::None
+        );
+    }
+
+    #[test]
+    fn the_descriptor_store_settings() {
+        let c = ok("[Service]\nExecStart=/a\n");
+        assert_eq!(c.fd_store_max, 0);
+        assert_eq!(c.fd_store_preserve, FdStorePreserve::Restart);
+        let c = ok(
+            "[Service]\nExecStart=/a\nFileDescriptorStoreMax=16\nFileDescriptorStorePreserve=yes\n",
+        );
+        assert_eq!(c.fd_store_max, 16);
+        assert_eq!(c.fd_store_preserve, FdStorePreserve::Yes);
+        for (value, mode) in [
+            ("no", FdStorePreserve::No),
+            ("false", FdStorePreserve::No),
+            ("1", FdStorePreserve::Yes),
+            ("restart", FdStorePreserve::Restart),
+        ] {
+            let c = ok(&format!(
+                "[Service]\nExecStart=/a\nFileDescriptorStorePreserve={value}\n"
+            ));
+            assert_eq!(c.fd_store_preserve, mode, "{value}");
+        }
+        assert_eq!(
+            warned("[Service]\nExecStart=/a\nFileDescriptorStoreMax=-1\nFileDescriptorStorePreserve=sometimes\n"),
+            [
+                "FileDescriptorStoreMax=-1: not a number, ignored",
+                "FileDescriptorStorePreserve=sometimes: unknown value"
+            ]
         );
     }
 

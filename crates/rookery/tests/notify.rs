@@ -8,12 +8,14 @@
 //! inside a message `|` is a newline, `NOW` the monotonic clock in microseconds and `CHILD` the
 //! pid of the process started last:
 //!
-//! - `send:MSG`, `sendfd:MSG:FILE` (with a descriptor of `FILE`), `child:MSG` (a process of its
+//! - `send:MSG`, `sendfd:MSG:FILE` (with a descriptor of `FILE`), `sendsock:MSG` (with one end of a
+//!   socket pair) and `dropsocks:` (close the far ends), `child:MSG` (a process of its
 //!   own sends it, and is waited for) and `daemon:NAME` (a process left running until `stop-NAME`
 //!   exists);
 //! - `wait:FILE` and `touch:FILE`, `sleep:MS`, `exit:CODE`;
 //! - `self:FILE` and `pid:FILE` (write this process's pid, and the last started one's),
-//!   `env:NAME:FILE` and `readfd:N:FILE` (write what a variable or descriptor holds, or `unset`).
+//!   `env:NAME:FILE` and `readfd:N:FILE` (write what a variable or a descriptor passed on as `$LISTEN_FDS` holds, or
+//!   `unset`).
 //!
 //! Files are in the directory the test and its services share. Its own test binary, because it
 //! makes the process a child subreaper, which is process-wide.
@@ -22,7 +24,7 @@ use std::fs::File;
 use std::io::{IoSlice, Read};
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
-use std::os::unix::net::UnixDatagram;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Mutex;
@@ -32,7 +34,7 @@ use rookery::condition::Host;
 use rookery::executor::JobResult;
 use rookery::graph::DependencyGraph;
 use rookery::job::{JobMode, JobType};
-use rookery::lifecycle::ActiveState;
+use rookery::lifecycle::{ActiveState, SubState};
 use rookery::paths::{Scope, SearchPath};
 use rookery::runner::{Runner, RunnerConfig};
 use rookery::specifier::SpecContext;
@@ -56,6 +58,8 @@ fn helper_process() {
     };
     let script = std::env::args().next_back().unwrap_or_default();
     let mut last: Option<Child> = None;
+    // The far ends of the sockets `sendsock` sent.
+    let mut peers: Vec<UnixStream> = Vec::new();
     for step in script.split(';').filter(|s| !s.is_empty()) {
         let mut fields = step.splitn(3, ':');
         let op = fields.next().unwrap_or_default();
@@ -68,8 +72,14 @@ fn helper_process() {
                 .replace("CHILD", &child_pid.to_string())
         };
         match op {
-            "send" => send(&message(a), None),
+            "send" => send(&message(a), None::<&File>),
             "sendfd" => send(&message(a), Some(&File::open(dir.join(b)).unwrap())),
+            "sendsock" => {
+                let (mine, peer) = UnixStream::pair().unwrap();
+                send(&message(a), Some(&mine));
+                peers.push(peer);
+            }
+            "dropsocks" => peers.clear(),
             "child" => {
                 let mut child = spawn_helper(&dir, &format!("send:{a};sleep:300"));
                 assert!(child.wait().unwrap().success());
@@ -87,6 +97,16 @@ fn helper_process() {
             }
             "readfd" => {
                 let fd: i32 = a.parse().unwrap();
+                // Only the descriptors `$LISTEN_FDS` counts are the manager's to hand down: what
+                // else is open there (the test runner's own, say) may block a read forever.
+                let listen_fds: i32 = std::env::var("LISTEN_FDS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                if fd < 3 || fd >= 3 + listen_fds {
+                    std::fs::write(dir.join(b), "unset").unwrap();
+                    continue;
+                }
                 // SAFETY: the manager's descriptors were handed down to this process, which
                 // owns them; if there is none the read fails and `unset` is written, and closing it
                 // is not attempted.
@@ -125,7 +145,7 @@ fn monotonic_usec() -> u64 {
 }
 
 /// `sd_notify(3)`: one datagram to `$NOTIFY_SOCKET`, with a descriptor if given.
-fn send(message: &str, fd: Option<&File>) {
+fn send(message: &str, fd: Option<&impl AsFd>) {
     use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
     let socket = UnixDatagram::unbound().unwrap();
     socket
@@ -520,7 +540,6 @@ fn notify_access_none_gets_no_socket_and_main_gets_one() {
 /// `FDSTORE=1`: systemd keeps the descriptor in the unit's store
 /// while `FileDescriptorStoreMax=` allows, and hands it to the next start as `$LISTEN_FDS`.
 #[test]
-#[ignore = "rookery#54"]
 fn a_stored_descriptor_comes_back_on_the_next_start() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let script = "env:LISTEN_FDS:listen-fds;readfd:3:fd3;sendfd:FDSTORE=1|FDNAME=stash:payload;\
@@ -545,4 +564,271 @@ fn a_stored_descriptor_comes_back_on_the_next_start() {
     rig.until("the restart", |r| !r.finished.is_empty());
     assert_eq!(rig.read("listen-fds"), "1");
     assert_eq!(rig.read("fd3"), "kept");
+}
+
+/// The unit's `fds` file, what `$LISTEN_FDS` was in its last run. The script writes it first
+/// thing, so a service that is up has written it.
+const STORING: &str =
+    "env:LISTEN_FDS:fds;sendfd:FDSTORE=1:payload;send:READY=1;wait:go-exit;exit:CODE";
+
+/// A rig for a service that stores `payload` on every run, with `service` settings added.
+fn storing(test: &str, service: &str, code: i32) -> Rig {
+    let script = STORING.replace("CODE", &code.to_string());
+    let rig = Rig::new(
+        test,
+        "svc.service",
+        &format!(
+            "Type=notify\nFileDescriptorStoreMax=4\n{service}ExecStart={}\n",
+            helper(&script)
+        ),
+    );
+    std::fs::write(rig.dir.join("payload"), "kept").unwrap();
+    rig
+}
+
+/// Starts the service, then `then`, and gives what its next run found in `$LISTEN_FDS`.
+fn next_run(rig: &mut Rig, then: impl FnOnce(&mut Rig)) -> String {
+    rig.request(JobType::Start);
+    rig.until("the first start", |r| r.state() == Active);
+    assert_eq!(rig.read("fds"), "unset");
+    assert_eq!(rig.runner.fd_store_names(&rig.unit), ["stored"]);
+    std::fs::remove_file(rig.dir.join("fds")).unwrap();
+    then(rig);
+    rig.until("the next run", |r| r.marker("fds") && r.state() == Active);
+    rig.read("fds")
+}
+
+fn restart(rig: &mut Rig) {
+    rig.request(JobType::Restart);
+}
+
+fn stop_and_start(rig: &mut Rig) {
+    rig.request(JobType::Stop);
+    rig.until("the stop", |r| r.state() == Inactive);
+    rig.request(JobType::Start);
+}
+
+#[test]
+fn the_default_keeps_the_store_across_a_restart_and_drops_it_on_a_stop() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        next_run(&mut storing("preserve-restart", "", 0), restart),
+        "1"
+    );
+    let mut rig = storing("preserve-stop", "", 0);
+    assert_eq!(next_run(&mut rig, stop_and_start), "unset");
+}
+
+#[test]
+fn a_crash_with_restart_keeps_the_store_and_a_failure_without_one_drops_it() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let crash = |rig: &mut Rig| {
+        rig.gate("go-exit");
+        rig.until("the restart to be pending", |r| {
+            r.service().state() == SubState::AutoRestart
+        });
+        // The next run must not leave at once.
+        std::fs::remove_file(rig.dir.join("go-exit")).unwrap();
+    };
+    let mut rig = storing(
+        "crash-restarts",
+        "Restart=on-failure\nRestartSec=300ms\n",
+        1,
+    );
+    assert_eq!(next_run(&mut rig, crash), "1");
+
+    let mut rig = storing("crash-stays-down", "", 1);
+    rig.request(JobType::Start);
+    rig.until("the start", |r| r.state() == Active);
+    assert_eq!(rig.runner.fd_store_names(&rig.unit), ["stored"]);
+    rig.gate("go-exit");
+    rig.until("the failure", |r| r.state() == ActiveState::Failed);
+    assert_eq!(rig.runner.fd_store_names(&rig.unit), [] as [String; 0]);
+}
+
+#[test]
+fn preserve_no_drops_the_store_on_a_restart_and_yes_keeps_it_through_a_stop() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rig = storing("preserve-no", "FileDescriptorStorePreserve=no\n", 0);
+    assert_eq!(next_run(&mut rig, restart), "unset");
+
+    let mut rig = storing("preserve-yes", "FileDescriptorStorePreserve=yes\n", 0);
+    assert_eq!(next_run(&mut rig, stop_and_start), "1");
+    rig.request(JobType::Stop);
+    rig.until("the stop", |r| r.state() == Inactive);
+    assert_eq!(rig.runner.fd_store_names(&rig.unit), ["stored"]);
+    // `systemctl clean --what=fdstore`.
+    rig.runner.release_fd_store(&rig.unit);
+    assert_eq!(rig.runner.fd_store_names(&rig.unit), [] as [String; 0]);
+}
+
+#[test]
+fn stored_descriptors_arrive_newest_first_with_their_names_and_only_in_exec_start() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let pre = "env:LISTEN_FDS:pre-fds;env:LISTEN_PID:pre-pid";
+    let main = "env:LISTEN_FDS:fds;env:LISTEN_FDNAMES:names;env:LISTEN_PID:listen-pid;\
+        self:me;readfd:3:fd3;readfd:4:fd4;readfd:5:fd5;\
+        sendfd:FDSTORE=1|FDNAME=first:payload;sendfd:FDSTORE=1:second;\
+        send:READY=1;wait:go-exit;exit:0";
+    let mut rig = Rig::new(
+        "listen",
+        "svc.service",
+        &format!(
+            "Type=notify\nFileDescriptorStoreMax=4\nExecStartPre={}\nExecStart={}\n",
+            helper(pre),
+            helper(main)
+        ),
+    );
+    std::fs::write(rig.dir.join("payload"), "one").unwrap();
+    std::fs::write(rig.dir.join("second"), "two").unwrap();
+    rig.request(JobType::Start);
+    rig.until("the first start", |r| r.state() == Active);
+    assert_eq!(rig.read("fds"), "unset");
+    assert_eq!(rig.read("listen-pid"), "unset");
+    assert_eq!(rig.runner.fd_store_names(&rig.unit), ["stored", "first"]);
+
+    rig.finished.clear();
+    rig.request(JobType::Restart);
+    rig.until("the restart", |r| !r.finished.is_empty());
+    assert_eq!(rig.read("fds"), "2");
+    assert_eq!(rig.read("names"), "stored:first");
+    // The descriptor store sent again isn't stored twice.
+    assert_eq!(rig.runner.fd_store_names(&rig.unit), ["stored", "first"]);
+    // `$LISTEN_PID` is the service's own pid, and the descriptors are fd 3 and 4, open on exec
+    // though they were received close-on-exec.
+    assert_eq!(rig.read("listen-pid"), rig.read("me"));
+    assert_eq!(rig.read("fd3"), "two");
+    assert_eq!(rig.read("fd4"), "one");
+    assert_eq!(rig.read("fd5"), "unset");
+    // `ExecStartPre=` is not handed them.
+    assert_eq!(rig.read("pre-fds"), "unset");
+    assert_eq!(rig.read("pre-pid"), "unset");
+}
+
+#[test]
+fn the_limit_removal_and_names_decide_what_is_kept() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let script = "sendfd:FDSTORE=1|FDNAME=a:payload;sendfd:FDSTORE=1|FDNAME=b:second;\
+        sendfd:FDSTORE=1|FDNAME=c:third;send:FDSTOREREMOVE=1|FDNAME=b;\
+        sendfd:FDSTORE=1|FDNAME=b\u{e9}:fourth;send:READY=1;wait:go-exit;exit:0";
+    let mut rig = Rig::new(
+        "limit",
+        "svc.service",
+        &format!(
+            "Type=notify\nFileDescriptorStoreMax=2\nExecStart={}\n",
+            helper(script)
+        ),
+    );
+    for f in ["payload", "second", "third", "fourth"] {
+        std::fs::write(rig.dir.join(f), f).unwrap();
+    }
+    rig.request(JobType::Start);
+    rig.until("the start", |r| r.state() == Active);
+    // `c` found the store full; once `b` was removed there was room again, for a descriptor
+    // whose name was not valid and so is `stored`.
+    rig.settle(Duration::from_millis(200));
+    assert_eq!(rig.runner.fd_store_names(&rig.unit), ["stored", "a"]);
+    // The refusal is logged; nothing else was refused.
+    assert_eq!(
+        rig.runner.take_log(),
+        ["svc.service: not storing 1 descriptor(s) named c: FileDescriptorStoreMax=2 reached, or already stored"]
+    );
+}
+
+#[test]
+fn nothing_is_stored_without_a_limit() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let script = "sendfd:FDSTORE=1:payload;send:READY=1;wait:go-exit;exit:0";
+    let mut rig = Rig::new(
+        "nolimit",
+        "svc.service",
+        &format!("Type=notify\nExecStart={}\n", helper(script)),
+    );
+    std::fs::write(rig.dir.join("payload"), "x").unwrap();
+    rig.request(JobType::Start);
+    rig.until("the start", |r| r.state() == Active);
+    rig.settle(Duration::from_millis(200));
+    assert_eq!(rig.runner.fd_store_names(&rig.unit), [] as [String; 0]);
+}
+
+#[test]
+fn a_stored_descriptor_whose_peer_hung_up_is_dropped_unless_polling_is_off() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let script = "sendsock:FDSTORE=1|FDNAME=polled;sendsock:FDSTORE=1|FDNAME=unpolled|FDPOLL=0;\
+        send:READY=1;wait:go-close;dropsocks:;wait:go-exit;exit:0";
+    let mut rig = Rig::new(
+        "hangup",
+        "svc.service",
+        &format!(
+            "Type=notify\nFileDescriptorStoreMax=4\nExecStart={}\n",
+            helper(script)
+        ),
+    );
+    rig.request(JobType::Start);
+    rig.until("both stored", |r| {
+        r.state() == Active && r.runner.fd_store_names(&r.unit).len() == 2
+    });
+    rig.gate("go-close");
+    rig.until("the hangup to be noticed", |r| {
+        r.runner.fd_store_names(&r.unit) == ["unpolled"]
+    });
+    rig.settle(Duration::from_millis(200));
+    assert_eq!(rig.runner.fd_store_names(&rig.unit), ["unpolled"]);
+}
+
+#[test]
+fn a_service_that_is_not_type_notify_may_store_descriptors_with_the_default_notify_access() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // `Type=simple`: `FileDescriptorStoreMax=` makes `NotifyAccess=main` the default, so the socket
+    // is there and `FDSTORE=1` is heard; the service says nothing else.
+    let script = "env:LISTEN_FDS:fds;sendfd:FDSTORE=1:payload;touch:sent;wait:go-exit;exit:0";
+    let mut rig = Rig::new(
+        "simple-store",
+        "svc.service",
+        &format!(
+            "Type=simple\nFileDescriptorStoreMax=2\nExecStart={}\n",
+            helper(script)
+        ),
+    );
+    std::fs::write(rig.dir.join("payload"), "kept").unwrap();
+    rig.request(JobType::Start);
+    rig.until("the store", |r| {
+        r.marker("sent") && r.runner.fd_store_names(&r.unit) == ["stored"]
+    });
+    std::fs::remove_file(rig.dir.join("sent")).unwrap();
+    rig.request(JobType::Restart);
+    rig.until("the next run", |r| r.marker("sent") && r.state() == Active);
+    assert_eq!(rig.read("fds"), "1");
+}
+
+#[test]
+fn a_descriptor_that_hung_up_is_not_passed_on_by_a_restart() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let script = "env:LISTEN_FDS:fds;sendsock:FDSTORE=1|FDNAME=sock;send:READY=1;\
+        wait:go-close;dropsocks:;touch:closed;wait:go-exit;exit:0";
+    let mut rig = Rig::new(
+        "hangup-restart",
+        "svc.service",
+        &format!(
+            "Type=notify\nFileDescriptorStoreMax=4\nExecStart={}\n",
+            helper(script)
+        ),
+    );
+    rig.request(JobType::Start);
+    rig.until("the store", |r| {
+        r.state() == Active && r.runner.fd_store_names(&r.unit) == ["sock"]
+    });
+    rig.gate("go-close");
+    // Without stepping the runner, which would notice the hangup.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !rig.marker("closed") {
+        assert!(Instant::now() < deadline, "the service didn't close");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::remove_file(rig.dir.join("closed")).unwrap();
+    std::fs::remove_file(rig.dir.join("go-close")).unwrap();
+    rig.finished.clear();
+    rig.request(JobType::Restart);
+    rig.until("the restart", |r| !r.finished.is_empty());
+    assert_eq!(rig.read("fds"), "unset");
 }

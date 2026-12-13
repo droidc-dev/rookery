@@ -7,7 +7,8 @@
 //! unit (`NotifyAccess=`) is the supervisor's decision.
 //!
 //! File descriptors sent along (`FDSTORE=1`, `BARRIER=1`) are returned to the caller, which keeps
-//! or drops them; dropping closes them, which is all a barrier needs.
+//! them (the runner's [`crate::fdstore::FdStore`]) or drops them; dropping closes them, which is
+//! all a barrier needs.
 
 use std::io::{self, IoSliceMut};
 use std::mem::MaybeUninit;
@@ -28,6 +29,16 @@ pub const MAX_MESSAGE: usize = 4096;
 /// The most file descriptors one message is sure to bring (alignment may leave room for a few
 /// more). A message whose descriptors don't fit is dropped, and they are closed.
 pub const MAX_FDS: usize = 16;
+
+/// What a stored descriptor is called when `FDNAME=` gave no valid name (`sd_listen_fds(3)`).
+pub const DEFAULT_FD_NAME: &str = "stored";
+
+/// Whether `name` can be a descriptor's name in `$LISTEN_FDNAMES`: at most 255 printable ASCII
+/// characters, and no `:`, which separates the names.
+#[must_use]
+pub fn fd_name_is_valid(name: &str) -> bool {
+    name.len() <= 255 && name.bytes().all(|b| (b' '..127).contains(&b) && b != b':')
+}
 
 /// `WATCHDOG=`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +82,8 @@ pub struct Notification {
     pub fdstore_remove: bool,
     /// `FDNAME=`.
     pub fdname: Option<String>,
+    /// `FDPOLL=0`: don't drop the stored descriptors when the peer hangs up.
+    pub fdpoll_off: bool,
     /// `BARRIER=1`: the sender waits until the descriptor it sent is closed.
     pub barrier: bool,
     /// Assignments this parser doesn't know or whose value didn't parse, as sent, so the caller
@@ -99,6 +112,15 @@ impl Notification {
                 "FDSTORE" => flag(value, &mut n.fdstore),
                 "FDSTOREREMOVE" => flag(value, &mut n.fdstore_remove),
                 "BARRIER" => flag(value, &mut n.barrier),
+                "FDPOLL" => match value {
+                    "0" => {
+                        n.fdpoll_off = true;
+                        true
+                    }
+                    // The default, spelled out.
+                    "1" => true,
+                    _ => false,
+                },
                 "STATUS" => set(&mut n.status, Some(value.to_string())),
                 "BUSERROR" => set(&mut n.bus_error, Some(value.to_string())),
                 "FDNAME" => set(&mut n.fdname, Some(value.to_string())),
@@ -274,7 +296,7 @@ mod tests {
         let n = Notification::parse(
             b"READY=1\nRELOADING=1\nSTOPPING=1\nSTATUS=Serving 3 clients\nMAINPID=4242\nERRNO=2\n\
               BUSERROR=org.example.Error\nEXIT_STATUS=3\nMONOTONIC_USEC=123\nEXTEND_TIMEOUT_USEC=5000000\n\
-              WATCHDOG=1\nWATCHDOG_USEC=20000000\nFDSTORE=1\nFDSTOREREMOVE=1\nFDNAME=listen\nBARRIER=1\n",
+              WATCHDOG=1\nWATCHDOG_USEC=20000000\nFDSTORE=1\nFDSTOREREMOVE=1\nFDNAME=listen\nFDPOLL=0\nBARRIER=1\n",
         );
         assert_eq!(
             n,
@@ -294,6 +316,7 @@ mod tests {
                 fdstore: true,
                 fdstore_remove: true,
                 fdname: Some("listen".into()),
+                fdpoll_off: true,
                 barrier: true,
                 ignored: Vec::new(),
             }
@@ -302,6 +325,29 @@ mod tests {
             Notification::parse(b"WATCHDOG=trigger").watchdog,
             Some(Watchdog::Trigger)
         );
+    }
+
+    #[test]
+    fn descriptor_names() {
+        assert!(fd_name_is_valid("listen-1 _.x"));
+        assert!(fd_name_is_valid(""));
+        assert!(fd_name_is_valid(&"a".repeat(255)));
+        assert!(!fd_name_is_valid(&"a".repeat(256)));
+        assert!(!fd_name_is_valid("a:b"));
+        assert!(!fd_name_is_valid("tab\t"));
+        assert!(!fd_name_is_valid("del\u{7f}"));
+        assert!(!fd_name_is_valid("caf\u{e9}"));
+    }
+
+    #[test]
+    fn fdpoll_is_off_only_for_zero() {
+        assert!(Notification::parse(b"FDPOLL=0").fdpoll_off);
+        let on = Notification::parse(b"FDPOLL=1");
+        assert!(!on.fdpoll_off);
+        assert_eq!(on.ignored, [] as [String; 0]);
+        let bad = Notification::parse(b"FDPOLL=off");
+        assert!(!bad.fdpoll_off);
+        assert_eq!(bad.ignored, ["FDPOLL=off"]);
     }
 
     #[test]
