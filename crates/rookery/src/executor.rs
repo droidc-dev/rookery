@@ -71,15 +71,17 @@
 //!   start skipped by a condition; types the stand-in doesn't run are exempt, as for
 //!   `Requisite=`. `PartOf=`, `Requires=` and stop propagation act only on stop and restart jobs,
 //!   which [`crate::job`] plans: a unit that stops on its own takes nothing with it along them.
-//! - `OnFailure=` and `OnSuccess=`: a unit entering `failed`, or `inactive` from any state but
-//!   `failed`, starts the units listed, in the mode `OnFailureJobMode=`/`OnSuccessJobMode=` names
+//! - `OnFailure=` and `OnSuccess=`: a unit entering `failed` from any state (`inactive` too, when
+//!   the start limit refuses a start), or `inactive` from any state but `failed`, starts the units
+//!   listed, in the mode `OnFailureJobMode=`/`OnSuccessJobMode=` names
 //!   (`replace` by default, and for the modes the planner doesn't have). An automatic restart
 //!   counts as passing through `failed` or `inactive`, by its result, unless `RestartMode=direct`
 //!   (`systemd.service(5)`); for `BindsTo=` too. A stop job ending in `inactive` starts the
 //!   `OnSuccess=` units as well: the man page names the state, not how it was reached.
 //! - `Upholds=`: when a unit becomes active, the units it upholds that are down with no job are
 //!   started, and when an upheld unit goes down with no job while a unit upholding it is active,
-//!   it is started again, in `fail` mode so it never cancels jobs queued for others. Only changes
+//!   it is started again, in `fail` mode so it never cancels jobs queued for others; not while the
+//!   holder has a stop queued. Only changes
 //!   trigger it, so a start skipped by a condition or refused by the start limit isn't retried
 //!   until something changes again.
 //! - `StopWhenUnneeded=yes`: when a unit changes state or its job ends, it and the units it pulls
@@ -342,6 +344,9 @@ struct Change {
     went_down: Option<ActiveState>,
     /// It entered `activating` or `active` from another state.
     came_up: bool,
+    /// It entered `failed` from any other state, `inactive` included (a start refused by the
+    /// start limit), or passed through it on an automatic restart: what `OnFailure=` reacts to.
+    entered_failed: bool,
 }
 
 /// The dependencies that keep a `StopWhenUnneeded=yes` unit running while the declaring unit is up
@@ -945,6 +950,7 @@ impl Executor {
                 unit: unit.clone(),
                 went_down: (!active).then_some(ActiveState::Inactive),
                 came_up: active,
+                entered_failed: false,
             });
         }
     }
@@ -970,15 +976,16 @@ impl Executor {
 
     fn react(&mut self, change: &Change, queued: &mut BTreeSet<(UnitName, JobType)>, now: Instant) {
         let unit = &change.unit;
+        // `OnFailure=`: "activated when this unit enters the "failed" state"; `OnSuccess=`:
+        // "... the "inactive" state".
+        if change.entered_failed {
+            let failed = ActiveState::Failed;
+            self.start_handlers(unit, failed, DependencyKind::OnFailure, queued, now);
+        } else if change.went_down == Some(ActiveState::Inactive) {
+            let inactive = ActiveState::Inactive;
+            self.start_handlers(unit, inactive, DependencyKind::OnSuccess, queued, now);
+        }
         if let Some(state) = change.went_down {
-            // `OnFailure=`: "activated when this unit enters the "failed" state"; `OnSuccess=`:
-            // "... the "inactive" state".
-            let kind = if state == ActiveState::Failed {
-                DependencyKind::OnFailure
-            } else {
-                DependencyKind::OnSuccess
-            };
-            self.start_handlers(unit, state, kind, queued, now);
             // `BindsTo=` also stops the binding unit "when a listed unit stops unexpectedly
             // (which includes when it fails)". One stopped by a job was stopped with it already;
             // one with a start queued (a restart) is coming back.
@@ -989,8 +996,7 @@ impl Executor {
                     .map(|d| d.from.clone())
                     .collect();
                 for binder in binders {
-                    let stopping = self.jobs.get(&binder).is_some_and(|j| j.ty.is_stop());
-                    if self.up_or_coming(&binder) && !stopping {
+                    if self.up_or_coming(&binder) && !self.stopping(&binder) {
                         let why = format!(
                             "{binder}: stopping: {unit}, which it is bound to (BindsTo=), is {}",
                             state.as_str()
@@ -1000,13 +1006,14 @@ impl Executor {
                 }
             }
             // `Upholds=`: "as long as this unit is up, all units listed in Upholds= are started
-            // whenever found to be inactive or failed, and no job is queued for them".
+            // whenever found to be inactive or failed, and no job is queued for them". A holder
+            // with a stop queued is on its way down, as in a shutdown stopping both.
             if self.startable(unit) {
                 let holder = self
                     .graph
                     .on(unit, DependencyKind::Upholds)
                     .map(|d| d.from.clone())
-                    .find(|h| self.is_up(h));
+                    .find(|h| self.is_up(h) && !self.stopping(h));
                 if let Some(holder) = holder {
                     let why = format!("{unit}: starting: {holder} upholds it (Upholds=)");
                     self.react_with(unit, JobType::Start, JobMode::Fail, why, queued, now);
@@ -1014,7 +1021,7 @@ impl Executor {
             }
         }
         if change.came_up {
-            if self.is_up(unit) {
+            if self.is_up(unit) && !self.stopping(unit) {
                 let upheld: Vec<UnitName> = self
                     .graph
                     .of(unit, DependencyKind::Upholds)
@@ -1042,8 +1049,7 @@ impl Executor {
                             UnitType::Service | UnitType::Target | UnitType::Slice
                         )
                 });
-            let stopping = self.jobs.get(unit).is_some_and(|j| j.ty.is_stop());
-            if let Some(bound) = bound.filter(|_| !stopping) {
+            if let Some(bound) = bound.filter(|_| !self.stopping(unit)) {
                 let why = format!(
                     "{unit}: stopping: {bound}, which it is bound to (BindsTo=, After=), is {}",
                     self.active_state(&bound).as_str()
@@ -1168,6 +1174,11 @@ impl Executor {
     /// `activating`, `active` or `reloading`.
     fn up_or_coming(&self, unit: &UnitName) -> bool {
         self.is_up(unit) || self.active_state(unit) == ActiveState::Activating
+    }
+
+    /// A stop is queued or running for `unit`.
+    fn stopping(&self, unit: &UnitName) -> bool {
+        self.jobs.get(unit).is_some_and(|j| j.ty.is_stop())
     }
 
     /// Down, with no job queued: what `Upholds=` starts.
@@ -1324,14 +1335,23 @@ impl Executor {
         } else {
             (is_down(state) && !is_down(was)).then_some(state)
         };
+        // `OnFailure=` units start when the unit "enters the "failed" state", from whatever state,
+        // so also from `inactive` when a start is refused by the start limit. That isn't going
+        // down: nothing bound to it or upholding it reacts.
+        let entered_failed = if restarting {
+            went_down == Some(ActiveState::Failed)
+        } else {
+            state == ActiveState::Failed && was != ActiveState::Failed
+        };
         let came_up = !restarting
             && state != was
             && matches!(state, ActiveState::Activating | ActiveState::Active);
-        if went_down.is_some() || came_up {
+        if went_down.is_some() || came_up || entered_failed {
             self.changes.push_back(Change {
                 unit: unit.clone(),
                 went_down,
                 came_up,
+                entered_failed,
             });
         }
         let Some(Kind::Service(s)) = self.units.get_mut(unit) else {
@@ -3113,5 +3133,338 @@ mod tests {
         t.request("w.service", JobType::Start);
         assert_eq!(t.state("n.target"), "active");
         assert_eq!(t.state("w.service"), "activating");
+    }
+
+    /// The same with services that take a while to stop: the bound unit's stop is ordered first
+    /// (`After=` reversed for stops), so it is down while the binding unit's stop still waits. That
+    /// unit is up with a stop queued, and isn't stopped a second time.
+    #[test]
+    fn a_waiting_stop_of_a_binding_service_is_not_queued_again() {
+        let mut t = units(&[
+            (
+                "b.service",
+                "After=a.service\n[Service]\nExecStart=/bin/b\nExecStop=/bin/stop-b\n",
+            ),
+            (
+                "a.service",
+                "BindsTo=b.service\n[Service]\nExecStart=/bin/a\nExecStop=/bin/stop-a\n",
+            ),
+        ]);
+        run_simple(&mut t, "b.service", 10);
+        run_simple(&mut t, "a.service", 11);
+        let effects = t.request("b.service", JobType::Stop);
+        assert!(
+            effects.contains(&"b.service spawn Control /bin/stop-b MAINPID=10 success".to_string()),
+            "{effects:?}"
+        );
+        assert_eq!(t.state("a.service"), "active");
+        let queued = t.ex.jobs();
+        assert_eq!(queued.len(), 2, "{queued:?}");
+        t.spawned("b.service", Role::Control, 20);
+        let mut effects = show(&t.ex.exited(&n("b.service"), 20, Some(0), None, t.now));
+        effects.extend(t.exit("b.service", 10, 0));
+        assert_eq!(t.state("b.service"), "inactive");
+        assert_eq!(logs(&effects), [] as [&str; 0]);
+        assert!(
+            effects.contains(&"a.service spawn Control /bin/stop-a MAINPID=11 success".to_string()),
+            "{effects:?}"
+        );
+        assert_eq!(t.ex.jobs().len(), 1);
+    }
+
+    /// `OnFailure=` units start when the unit "enters the "failed" state", whatever it was before:
+    /// also from `inactive`, when a start (here one `Upholds=` asks for) is refused by the start
+    /// limit. Nothing bound to it reacts, and a refused start of a unit already failed is silent.
+    #[test]
+    fn on_failure_fires_when_the_start_limit_refuses_a_start_of_an_inactive_unit() {
+        let mut t = units(&[
+            ("h.target", "Upholds=u.service\n"),
+            (
+                "u.service",
+                "StartLimitBurst=2\nStartLimitIntervalSec=1h\nOnFailure=handler.target\nOnSuccess=ok.target\n[Service]\nExecStart=/bin/u\n",
+            ),
+            ("handler.target", ""),
+            ("ok.target", ""),
+        ]);
+        t.request("h.target", JobType::Start);
+        t.spawned("u.service", Role::Main, 10);
+        t.exit("u.service", 10, 0);
+        t.spawned("u.service", Role::Main, 11);
+        t.request("ok.target", JobType::Stop);
+        let effects = t.exit("u.service", 11, 0);
+        let lines = logs(&effects);
+        assert_eq!(
+            lines[0],
+            "ok.target: starting: u.service is inactive (OnSuccess=)"
+        );
+        assert_eq!(
+            lines[1],
+            "u.service: starting: h.target upholds it (Upholds=)"
+        );
+        assert!(lines[2].contains("refusing to start"), "{lines:?}");
+        assert_eq!(
+            lines[3],
+            "handler.target: starting: u.service is failed (OnFailure=)"
+        );
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(t.state("u.service"), "failed");
+        assert_eq!(t.state("handler.target"), "active");
+        // Failed to failed: nothing.
+        t.request("handler.target", JobType::Stop);
+        let tx = Transaction::plan(
+            t.ex.graph(),
+            &t.ex.snapshot(),
+            &n("u.service"),
+            JobType::Start,
+            JobMode::Replace,
+        )
+        .unwrap();
+        let (_, effects) = t.ex.enqueue(&tx, t.now);
+        let effects = show(&effects);
+        assert!(
+            effects.contains(&"u.service start failed".to_string()),
+            "{effects:?}"
+        );
+        assert!(
+            !logs(&effects).iter().any(|l| l.contains("OnFailure")),
+            "{effects:?}"
+        );
+        assert_eq!(t.state("handler.target"), "inactive");
+    }
+
+    /// `Restart=always` with clean exits: the automatic restart the start limit refuses ends
+    /// `failed`, and `OnFailure=` runs.
+    #[test]
+    fn on_failure_fires_when_the_start_limit_ends_automatic_restarts() {
+        let mut t = units(&[
+            (
+                "r.service",
+                "StartLimitBurst=2\nStartLimitIntervalSec=1h\nOnFailure=handler.target\n[Service]\nExecStart=/bin/r\nRestart=always\n",
+            ),
+            ("handler.target", ""),
+        ]);
+        run_simple(&mut t, "r.service", 10);
+        t.exit("r.service", 10, 0);
+        assert_eq!(
+            t.ex.service(&n("r.service")).unwrap().state(),
+            SubState::AutoRestart
+        );
+        t.ex.timer(&n("r.service"), t.now + std::time::Duration::from_secs(1));
+        t.spawned("r.service", Role::Main, 11);
+        assert_eq!(t.state("r.service"), "active");
+        t.exit("r.service", 11, 0);
+        let effects = show(
+            &t.ex
+                .timer(&n("r.service"), t.now + std::time::Duration::from_secs(2)),
+        );
+        assert!(
+            logs(&effects)
+                .iter()
+                .any(|l| l.contains("refusing to start")),
+            "{effects:?}"
+        );
+        assert!(
+            logs(&effects).contains(&"handler.target: starting: r.service is failed (OnFailure=)"),
+            "{effects:?}"
+        );
+        assert_eq!(t.state("r.service"), "failed");
+        assert_eq!(t.state("handler.target"), "active");
+    }
+
+    /// `Upholds=` acts only while the holder is up: one with a stop queued (waiting here for a unit
+    /// that needs it to stop first) doesn't start what it upholds again.
+    #[test]
+    fn upholds_does_not_restart_a_unit_while_the_holder_is_stopping() {
+        let mut t = units(&[
+            ("h.service", "Upholds=u.service\n[Service]\nExecStart=/bin/h\n"),
+            ("u.service", "[Service]\nExecStart=/bin/u\n"),
+            (
+                "x.service",
+                "Requires=h.service\nAfter=h.service\n[Service]\nExecStart=/bin/x\nExecStop=/bin/stop-x\n",
+            ),
+        ]);
+        t.request("h.service", JobType::Start);
+        t.spawned("h.service", Role::Main, 10);
+        t.spawned("u.service", Role::Main, 11);
+        assert_eq!(t.state("u.service"), "active");
+        run_simple(&mut t, "x.service", 12);
+        t.request("h.service", JobType::Stop);
+        assert_eq!(t.state("h.service"), "active");
+        assert_eq!(t.ex.jobs().len(), 2);
+        let effects = t.exit("u.service", 11, 0);
+        assert_eq!(logs(&effects), [] as [&str; 0]);
+        assert_eq!(t.state("u.service"), "inactive");
+        assert_eq!(t.ex.jobs().len(), 2);
+    }
+
+    /// `OnSuccess=` reacts to entering `inactive`: a target coming up starts nothing, one stopped
+    /// starts its units. With `OnFailureJobMode=replace` every unit listed starts; with `isolate`
+    /// and a single unit, that unit is isolated.
+    #[test]
+    fn handlers_start_only_on_their_state_and_in_their_mode() {
+        let mut t = units(&[
+            ("u.target", "OnSuccess=s.target\n"),
+            ("s.target", ""),
+            (
+                "two.service",
+                "OnFailure=h1.target h2.target\n[Service]\nExecStart=/bin/two\n",
+            ),
+            (
+                "one.service",
+                "OnFailure=rescue.target\nOnFailureJobMode=isolate\n[Service]\nExecStart=/bin/one\n",
+            ),
+            ("h1.target", ""),
+            ("h2.target", ""),
+            ("rescue.target", "AllowIsolate=yes\n"),
+            ("other.target", ""),
+        ]);
+        let effects = t.request("u.target", JobType::Start);
+        assert_eq!(logs(&effects), [] as [&str; 0]);
+        assert_eq!(t.state("s.target"), "inactive");
+        let effects = t.request("u.target", JobType::Stop);
+        assert_eq!(
+            logs(&effects),
+            ["s.target: starting: u.target is inactive (OnSuccess=)"]
+        );
+        run_simple(&mut t, "two.service", 10);
+        t.exit("two.service", 10, 1);
+        assert_eq!(t.state("h1.target"), "active");
+        assert_eq!(t.state("h2.target"), "active");
+        t.request("other.target", JobType::Start);
+        run_simple(&mut t, "one.service", 11);
+        let effects = t.exit("one.service", 11, 1);
+        assert_eq!(
+            logs(&effects),
+            ["rescue.target: starting: one.service is failed (OnFailure=)"]
+        );
+        assert_eq!(t.state("rescue.target"), "active");
+        assert_eq!(t.state("other.target"), "inactive");
+    }
+
+    /// `Upholds=` starts only units that are "inactive or failed, and no job is queued for them":
+    /// a holder coming up leaves an active upheld unit alone, and once a holder service is up it
+    /// starts again a unit that failed while it was still starting.
+    #[test]
+    fn upholds_starts_only_down_units_when_a_holder_comes_up() {
+        let mut t = units(&[
+            ("h.target", "Upholds=u.service\n"),
+            (
+                "hs.service",
+                "Upholds=v.service\n[Service]\nExecStart=/bin/hs\n",
+            ),
+            ("u.service", "[Service]\nExecStart=/bin/u\n"),
+            ("v.service", "[Service]\nExecStart=/bin/v\n"),
+        ]);
+        run_simple(&mut t, "u.service", 10);
+        let effects = t.request("h.target", JobType::Start);
+        assert_eq!(logs(&effects), [] as [&str; 0]);
+        // v.service fails to spawn while hs.service is activating: nothing upholds it yet.
+        t.request("hs.service", JobType::Start);
+        assert_eq!(t.state("hs.service"), "activating");
+        let effects = show(&t.ex.spawn_failed(&n("v.service"), Role::Main, t.now));
+        assert!(
+            effects.contains(&"v.service start failed".to_string()),
+            "{effects:?}"
+        );
+        assert_eq!(logs(&effects), [] as [&str; 0]);
+        assert_eq!(t.state("v.service"), "failed");
+        let effects = t.spawned("hs.service", Role::Main, 11);
+        assert_eq!(
+            logs(&effects),
+            ["v.service: starting: hs.service upholds it (Upholds=)"]
+        );
+        assert_eq!(t.state("v.service"), "activating");
+    }
+
+    /// `BindsTo=` stops the binding unit when the bound one "stops unexpectedly", not when it goes
+    /// down with a start of its own queued (here a restart waiting for a unit it is ordered after).
+    #[test]
+    fn binds_to_leaves_the_binding_unit_alone_while_the_bound_one_is_coming_back() {
+        let mut t = units(&[
+            ("x.service", "[Service]\nExecStart=/bin/x\n"),
+            (
+                "b.service",
+                "After=x.service\n[Service]\nExecStart=/bin/b\n",
+            ),
+            (
+                "a.service",
+                "BindsTo=b.service\nAfter=b.service\n[Service]\nExecStart=/bin/a\n",
+            ),
+        ]);
+        run_simple(&mut t, "b.service", 10);
+        run_simple(&mut t, "a.service", 11);
+        t.request("x.service", JobType::Start);
+        // The restart also queues a try-restart of a.service, which waits for it.
+        t.request("b.service", JobType::Restart);
+        assert_eq!(t.ex.jobs().len(), 3);
+        let effects = t.exit("b.service", 10, 0);
+        assert_eq!(logs(&effects), [] as [&str; 0]);
+        assert_eq!(t.state("b.service"), "inactive");
+        assert_eq!(t.state("a.service"), "active");
+    }
+
+    /// `BindsTo=` with `After=` on a service: it is stopped as it comes up, its bound unit having
+    /// been skipped by a condition.
+    #[test]
+    fn binds_to_with_after_stops_a_service_as_it_comes_up() {
+        let mut t = units(&[
+            (
+                "b.service",
+                "ConditionPathExists=/nonexistent\n[Service]\nExecStart=/bin/b\n",
+            ),
+            (
+                "a.service",
+                "BindsTo=b.service\nAfter=b.service\n[Service]\nExecStart=/bin/a\n",
+            ),
+        ]);
+        let effects = t.request("a.service", JobType::Start);
+        assert!(
+            logs(&effects).contains(
+                &"a.service: stopping: b.service, which it is bound to (BindsTo=, After=), is inactive"
+            ),
+            "{effects:?}"
+        );
+        assert!(
+            effects.contains(&"a.service start canceled".to_string()),
+            "{effects:?}"
+        );
+    }
+
+    /// A unit without `StopWhenUnneeded=yes` stays when nothing needs it any more.
+    #[test]
+    fn only_units_that_ask_are_stopped_when_unneeded() {
+        let mut t = units(&[
+            ("m.target", ""),
+            ("v.service", "Wants=m.target\n[Service]\nExecStart=/bin/v\n"),
+        ]);
+        run_simple(&mut t, "v.service", 10);
+        let effects = t.exit("v.service", 10, 0);
+        assert_eq!(logs(&effects), [] as [&str; 0]);
+        assert_eq!(t.state("m.target"), "active");
+    }
+
+    /// Events handed in through `bus_name_acquired` are reacted to too.
+    #[test]
+    fn a_dbus_service_coming_up_is_reacted_to() {
+        let mut t = units(&[
+            (
+                "d.service",
+                "Upholds=x.target\n[Service]\nType=dbus\nBusName=org.example.D\nExecStart=/bin/d\n",
+            ),
+            ("dbus.socket", ""),
+            ("x.target", "ConditionPathExists=/nonexistent\n"),
+        ]);
+        t.request("d.service", JobType::Start);
+        t.spawned("d.service", Role::Main, 10);
+        assert_eq!(t.state("d.service"), "activating");
+        let effects = show(&t.ex.bus_name_acquired(&n("d.service"), t.now));
+        assert!(
+            effects.contains(&"d.service start done".to_string()),
+            "{effects:?}"
+        );
+        assert!(
+            logs(&effects).contains(&"x.target: starting: d.service upholds it (Upholds=)"),
+            "{effects:?}"
+        );
     }
 }
