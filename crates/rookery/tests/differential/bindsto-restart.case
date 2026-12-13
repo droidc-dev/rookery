@@ -1,0 +1,37 @@
+# BindsTo= with After= on a unit restarted while a condition now skips it: what the restart does
+# to the unit bound to it, which it reaches as a try-restart (#38).
+--- gate.service
+[Unit]
+DefaultDependencies=no
+ConditionPathExists=!@DIR@/off
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- held.service
+[Unit]
+DefaultDependencies=no
+BindsTo=gate.service
+After=gate.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'echo "%n start" >> @LOG@'
+ExecStart=/bin/sleep 300
+--- off.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/bin/touch @DIR@/off
+--- script
+start held.service
+settle
+checkpoint
+start off.service
+settle
+restart gate.service
+settle
+checkpoint

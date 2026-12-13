@@ -1,0 +1,72 @@
+checkpoint 1
+job bound-late.service start done
+job late-skip.service start done
+job slow.service start done
+order 1 slow.service start
+state bound-after.target inactive dead
+state bound-cond.service inactive dead success 0
+state bound-late.service active running success 0
+state bound-slow.service inactive dead success 0
+state late-skip.service inactive dead success 0
+state req-after.service inactive dead success 0
+state req-unordered.service inactive dead success 0
+state requisite-after.service inactive dead success 0
+state skip.service inactive dead success 0
+state slow.service active exited success 0
+checkpoint 2
+job bound-slow.service start done
+job bound-slow.service stop done
+job skip.service start done
+order 2 bound-slow.service start
+state bound-after.target inactive dead
+state bound-cond.service inactive dead success 0
+state bound-late.service active running success 0
+state bound-slow.service inactive dead success 0
+state late-skip.service inactive dead success 0
+state req-after.service inactive dead success 0
+state req-unordered.service inactive dead success 0
+state requisite-after.service inactive dead success 0
+state skip.service inactive dead success 0
+state slow.service active exited success 0
+checkpoint 3
+job bound-after.target start dependency
+job bound-cond.service start done
+job skip.service start done
+state bound-after.target inactive dead
+state bound-cond.service inactive dead success 0
+state bound-late.service active running success 0
+state bound-slow.service inactive dead success 0
+state late-skip.service inactive dead success 0
+state req-after.service inactive dead success 0
+state req-unordered.service inactive dead success 0
+state requisite-after.service inactive dead success 0
+state skip.service inactive dead success 0
+state slow.service active exited success 0
+checkpoint 4
+job req-after.service start done
+job req-unordered.service start done
+job requisite-after.service start dependency
+job skip.service start done
+state bound-after.target inactive dead
+state bound-cond.service inactive dead success 0
+state bound-late.service active running success 0
+state bound-slow.service inactive dead success 0
+state late-skip.service inactive dead success 0
+state req-after.service active running success 0
+state req-unordered.service active running success 0
+state requisite-after.service inactive dead success 0
+state skip.service inactive dead success 0
+state slow.service active exited success 0
+checkpoint 5
+job bound-late.service stop done
+job late-skip.service start done
+state bound-after.target inactive dead
+state bound-cond.service inactive dead success 0
+state bound-late.service inactive dead success 0
+state bound-slow.service inactive dead success 0
+state late-skip.service inactive dead success 0
+state req-after.service active running success 0
+state req-unordered.service active running success 0
+state requisite-after.service inactive dead success 0
+state skip.service inactive dead success 0
+state slow.service active exited success 0
