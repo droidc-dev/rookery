@@ -241,7 +241,7 @@ jobs:
       - name: Compile the tests for both ABIs
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-        run: cargo ndk -t arm64-v8a -t x86_64 --platform 26 test --workspace --no-run
+        run: cargo ndk -t arm64-v8a -t x86_64 --platform 26 build --workspace --tests
       - name: Check the binaries
         run: |
           mkdir -p dist
