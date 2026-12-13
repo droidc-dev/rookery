@@ -1,0 +1,15 @@
+checkpoint 1
+job up.service restart done
+job up.service restart failed
+job up.service start done
+order 1 up.service run
+order 2 up.service run
+state loop.service inactive dead success 0
+state up.service failed failed start-limit-hit 0
+checkpoint 2
+job loop.service start done
+job loop.service start failed
+order 3 loop.service run
+order 4 loop.service run
+state loop.service failed failed start-limit-hit 2
+state up.service failed failed start-limit-hit 0

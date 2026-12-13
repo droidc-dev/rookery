@@ -343,6 +343,9 @@ pub struct ServiceConfig {
     /// `StartLimitIntervalSec=` and `StartLimitBurst=` (in `[Unit]`, or under their old names
     /// `StartLimitInterval=` and `StartLimitBurst=` in `[Service]`, as before).
     pub start_limit: StartLimit,
+    /// `CollectMode=inactive-or-failed` (in `[Unit]`): a failed service may be unloaded too, not
+    /// only an inactive one (`inactive`, the default).
+    pub collect_failed: bool,
     pub success_exit_status: ExitStatusSet,
     pub restart_prevent_exit_status: ExitStatusSet,
     pub restart_force_exit_status: ExitStatusSet,
@@ -873,6 +876,14 @@ impl<'a> Reader<'a> {
         for w in limit_warnings {
             self.warn(&w.key, &w.value, w.message);
         }
+        let collect_failed = match self.unit.value("Unit", "CollectMode") {
+            None | Some("" | "inactive") => false,
+            Some("inactive-or-failed") => true,
+            Some(v) => {
+                self.warn("CollectMode", v, "unknown value");
+                false
+            }
+        };
         let standard_input = self.stdio("StandardInput", Stdio::Null);
         let standard_output = self.stdio("StandardOutput", Stdio::Journal);
         let standard_error = self.stdio("StandardError", Stdio::Inherit);
@@ -899,6 +910,7 @@ impl<'a> Reader<'a> {
             runtime_max: self.span("RuntimeMaxSec").unwrap_or(None),
             watchdog,
             start_limit,
+            collect_failed,
             success_exit_status: self.exit_statuses("SuccessExitStatus"),
             restart_prevent_exit_status: self.exit_statuses("RestartPreventExitStatus"),
             restart_force_exit_status: self.exit_statuses("RestartForceExitStatus"),
@@ -1128,6 +1140,23 @@ mod tests {
         assert_eq!(
             warned("[Service]\nExecStart=/a\nStartLimitBurst=-1\n"),
             ["StartLimitBurst=-1: not a number, ignored"]
+        );
+    }
+
+    #[test]
+    fn collect_mode() {
+        assert!(!ok("[Service]\nExecStart=/a\n").collect_failed);
+        assert!(!ok("[Unit]\nCollectMode=inactive\n[Service]\nExecStart=/a\n").collect_failed);
+        assert!(
+            ok("[Unit]\nCollectMode=inactive-or-failed\n[Service]\nExecStart=/a\n").collect_failed
+        );
+        assert!(
+            !ok("[Unit]\nCollectMode=inactive-or-failed\nCollectMode=\n[Service]\nExecStart=/a\n")
+                .collect_failed
+        );
+        assert_eq!(
+            warned("[Unit]\nCollectMode=never\n[Service]\nExecStart=/a\n"),
+            ["CollectMode=never: unknown value"]
         );
     }
 

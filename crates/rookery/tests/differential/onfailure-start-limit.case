@@ -1,5 +1,6 @@
 # Starts refused by StartLimitBurst= and OnFailure= (#34). once.service succeeds and goes inactive
-# each time: systemd 262 runs it every time, past the burst. keep.service stays active and is
+# each time, and nothing references it, so systemd unloads it in between and runs it every time,
+# past the burst (#37, collect.case). keep.service stays active and is
 # restarted: the restart that goes over the burst stops it and then refuses the start, so the unit
 # goes from inactive to failed (start-limit-hit), which starts its OnFailure= unit.
 --- once.service

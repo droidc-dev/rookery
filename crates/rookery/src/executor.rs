@@ -96,7 +96,9 @@
 //! Not here yet: the `$MONITOR_*` variables `OnFailure=`/`OnSuccess=` units get,
 //! `JobTimeoutAction=` and `StartLimitAction=` other than `none`, and the watchdog. Start limits
 //! and `RuntimeMaxSec=` are the lifecycle's ([`crate::lifecycle`]); a start a condition rules out
-//! never reaches it, so it isn't counted.
+//! never reaches it, so it isn't counted. Where systemd would unload a unit (garbage collection:
+//! inactive, nothing that is kept references it), the executor makes the service forget its count,
+//! `NRestarts` and result instead (`Executor::collect`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -327,6 +329,11 @@ pub struct Executor {
     jobs: BTreeMap<UnitName, Job>,
     /// For each unit, the units it is ordered against: `true` when it comes first (`Before=`).
     ordering: BTreeMap<UnitName, BTreeSet<(UnitName, bool)>>,
+    /// For each unit, the units it names in any dependency setting: what it keeps loaded
+    /// ([`Executor::collect`]).
+    references: BTreeMap<UnitName, BTreeSet<UnitName>>,
+    /// For each unit named in `OnFailure=` or `OnSuccess=`, the units that name it.
+    handler_of: BTreeMap<UnitName, BTreeSet<UnitName>>,
     next_id: u32,
     effects: Vec<Effect>,
     /// State changes not yet reacted to (see [`Executor::settle`]).
@@ -376,6 +383,8 @@ impl Executor {
             units: BTreeMap::new(),
             jobs: BTreeMap::new(),
             ordering: BTreeMap::new(),
+            references: BTreeMap::new(),
+            handler_of: BTreeMap::new(),
             next_id: 1,
             effects: Vec::new(),
             changes: VecDeque::new(),
@@ -387,7 +396,22 @@ impl Executor {
 
     fn index_ordering(&mut self) {
         self.ordering.clear();
+        self.references.clear();
+        self.handler_of.clear();
         for d in self.graph.dependencies() {
+            self.references
+                .entry(d.from.clone())
+                .or_default()
+                .insert(d.to.clone());
+            if matches!(
+                d.kind,
+                DependencyKind::OnFailure | DependencyKind::OnSuccess
+            ) {
+                self.handler_of
+                    .entry(d.to.clone())
+                    .or_default()
+                    .insert(d.from.clone());
+            }
             let (before, after) = match d.kind {
                 DependencyKind::Before => (&d.from, &d.to),
                 DependencyKind::After => (&d.to, &d.from),
@@ -969,7 +993,62 @@ impl Executor {
             } else if let Some(unit) = self.touched.pop_first() {
                 self.stop_unneeded(&unit, &mut queued, now);
             } else {
-                return;
+                break;
+            }
+        }
+        self.collect();
+    }
+
+    /// Garbage collection: systemd unloads a unit that may go (`unit_may_gc()`: inactive, or
+    /// failed with `CollectMode=inactive-or-failed`, with no job, no process left and no job
+    /// queued for its `OnFailure=`/`OnSuccess=` units) unless a unit it keeps loaded references
+    /// it, which every dependency setting does from the unit declaring it (`Wants=`, `After=`,
+    /// `OnFailure=`, a `.wants/` link, a default dependency ...). The next start loads it afresh,
+    /// so its starts counted against `StartLimitBurst=`, `NRestarts` and result are gone. rookery
+    /// keeps every unit, so it forgets those instead ([`Service::collect`]).
+    fn collect(&mut self) {
+        // Most passes have nothing to collect: every service is up, coming up or kept by its state.
+        let any = self
+            .units
+            .values()
+            .any(|k| matches!(k, Kind::Service(s) if s.collectable()));
+        if !any {
+            return;
+        }
+        // Kept on their own: units with a job, units that may not go, and units with a job queued
+        // for one of their `OnFailure=`/`OnSuccess=` units.
+        let mut kept: Vec<&UnitName> = self.jobs.keys().collect();
+        for unit in self.jobs.keys() {
+            kept.extend(self.handler_of.get(unit).into_iter().flatten());
+        }
+        for (unit, kind) in &self.units {
+            let may_go = match kind {
+                Kind::Service(s) => s.collectable(),
+                other => other.active_state() == ActiveState::Inactive,
+            };
+            if !may_go {
+                kept.push(unit);
+            }
+        }
+        // And whatever a kept unit references.
+        let mut seen: BTreeSet<&UnitName> = BTreeSet::new();
+        while let Some(unit) = kept.pop() {
+            if seen.insert(unit) {
+                kept.extend(self.references.get(unit).into_iter().flatten());
+            }
+        }
+        let collected: Vec<UnitName> = self
+            .units
+            .iter()
+            .filter(|(u, k)| !seen.contains(u) && matches!(k, Kind::Service(s) if s.collectable()))
+            .map(|(u, _)| u.clone())
+            .collect();
+        for unit in collected {
+            if let Some(Kind::Service(s)) = self.units.get_mut(&unit) {
+                // No `Change`: the service is already down, and a failed one turning inactive here
+                // is what a fresh load shows. Only units nothing kept references are collected, so
+                // no unit is left to react to it (and systemd notifies none either).
+                s.collect();
             }
         }
     }
@@ -1540,6 +1619,125 @@ mod tests {
 
     fn n(value: &str) -> UnitName {
         UnitName::parse(value).unwrap()
+    }
+
+    /// systemd unloads an inactive unit that nothing it keeps references, and the next start loads
+    /// it afresh: the starts counted against `StartLimitBurst=` are gone, and so are `NRestarts`
+    /// and a failure under `CollectMode=inactive-or-failed`. A unit an active one references (here
+    /// by `After=`) keeps them, and so does a failed one by default.
+    #[test]
+    fn a_unit_nothing_keeps_loaded_forgets_its_start_limit_and_restarts() {
+        let limit = "StartLimitBurst=1\nStartLimitIntervalSec=1h\n";
+        let mut t = units(&[
+            (
+                "loose.service",
+                &format!("{limit}[Service]\nExecStart=/bin/a\n"),
+            ),
+            (
+                "held.service",
+                &format!("{limit}[Service]\nExecStart=/bin/a\n"),
+            ),
+            (
+                "collected.service",
+                &format!("{limit}CollectMode=inactive-or-failed\n[Service]\nExecStart=/bin/a\n"),
+            ),
+            (
+                "failing.service",
+                &format!("{limit}[Service]\nExecStart=/bin/a\n"),
+            ),
+            (
+                "restarted.service",
+                "[Service]\nExecStart=/bin/a\nRestart=on-failure\n",
+            ),
+            ("holder.target", "After=held.service restarted.service\n"),
+            ("idle.target", "After=loose.service\n"),
+        ]);
+        t.request("holder.target", JobType::Start);
+        let mut pid = 10;
+        let mut run = |t: &mut T, unit: &str, code: i32| {
+            pid += 1;
+            t.up(unit, pid);
+            t.exit(unit, pid, code);
+        };
+        // Started three times past a burst of 1, ending cleanly each time.
+        for _ in 0..3 {
+            run(&mut t, "loose.service", 0);
+            assert_eq!(t.state("loose.service"), "inactive");
+        }
+        run(&mut t, "held.service", 0);
+        let effects = t.request("held.service", JobType::Start);
+        assert_eq!(effects.last().unwrap(), "held.service start failed");
+        assert_eq!(t.state("held.service"), "failed");
+        // Failed, but collected anyway.
+        for _ in 0..3 {
+            run(&mut t, "collected.service", 1);
+            assert_eq!(t.state("collected.service"), "inactive");
+            let s = t.ex.service(&n("collected.service")).unwrap();
+            assert_eq!(s.result().as_str(), "success");
+        }
+        // Failed, and kept so.
+        run(&mut t, "failing.service", 1);
+        assert_eq!(t.state("failing.service"), "failed");
+        let effects = t.request("failing.service", JobType::Start);
+        assert_eq!(effects.last().unwrap(), "failing.service start failed");
+        let s = t.ex.service(&n("failing.service")).unwrap();
+        assert_eq!(s.result().as_str(), "start-limit-hit");
+        // NRestarts outlasts a stop only while something keeps the unit.
+        run(&mut t, "restarted.service", 1);
+        t.ex.timer(
+            &n("restarted.service"),
+            t.now + std::time::Duration::from_secs(1),
+        );
+        t.spawned("restarted.service", Role::Main, 99);
+        t.request("restarted.service", JobType::Stop);
+        t.exit("restarted.service", 99, 0);
+        assert_eq!(t.state("restarted.service"), "inactive");
+        let s = t.ex.service(&n("restarted.service")).unwrap();
+        assert_eq!(s.restarts(), 1);
+        t.request("holder.target", JobType::Stop);
+        let s = t.ex.service(&n("restarted.service")).unwrap();
+        assert_eq!(s.restarts(), 0);
+    }
+
+    /// Collection runs after every event, so it must not cost units x edges: on a graph of a few
+    /// thousand units, starting and stopping some of them stays fast (a generous bound: the
+    /// first, quadratic pass took over 10s here in a debug build).
+    #[test]
+    fn collection_stays_cheap_on_a_large_graph() {
+        const N: usize = 2000;
+        let names: Vec<String> = (0..N).map(|i| format!("s{i}.service")).collect();
+        let bodies: Vec<String> = (0..N)
+            .map(|i| {
+                let next = (i + 1) % N;
+                format!("After=s{next}.service\nOnFailure=s{next}.service\n[Service]\nExecStart=/bin/a\n")
+            })
+            .collect();
+        // One load reaches them all, following `OnFailure=`.
+        let dir = TempDir::new();
+        for (name, body) in names.iter().zip(&bodies) {
+            dir.write(
+                &format!("units/{name}"),
+                &format!("[Unit]\nDefaultDependencies=no\n{body}"),
+            );
+        }
+        let loader = Loader::new(SearchPath::from_dirs([dir.path().join("units")]));
+        let graph = DependencyGraph::load(&loader, &n("s0.service"), Scope::System);
+        assert_eq!(graph.units().len(), N);
+        let facts = SpecContext::for_unit(n("s0.service"), Scope::System);
+        let mut t = T {
+            _dir: dir,
+            ex: Executor::new(graph, Host::default(), facts),
+            now: Instant::now(),
+        };
+        let started = Instant::now();
+        for (i, unit) in names.iter().take(100).enumerate() {
+            let pid = 10 + u32::try_from(i).unwrap();
+            t.up(unit, pid);
+            t.exit(unit, pid, 0);
+            assert_eq!(t.state(unit), "inactive");
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
     }
 
     /// Units without default dependencies unless they ask, and an executor over all of them.
@@ -2211,13 +2409,18 @@ mod tests {
     fn a_start_ruled_out_by_a_condition_is_not_counted_against_the_start_limit() {
         let dir = TempDir::new();
         let flag = dir.path().join("flag");
-        let mut t = units(&[(
-            "a.service",
-            &format!(
-                "ConditionPathExists={}\nStartLimitBurst=1\n[Service]\nExecStart=/bin/a\n",
-                flag.display()
+        let mut t = units(&[
+            (
+                "a.service",
+                &format!(
+                    "ConditionPathExists={}\nStartLimitBurst=1\n[Service]\nExecStart=/bin/a\n",
+                    flag.display()
+                ),
             ),
-        )]);
+            // Keeps a.service loaded, so its count isn't forgotten while it is inactive.
+            ("holder.target", "After=a.service\n"),
+        ]);
+        t.request("holder.target", JobType::Start);
         for _ in 0..3 {
             let effects = t.request("a.service", JobType::Start);
             assert_eq!(effects.last().unwrap(), "a.service start done");
