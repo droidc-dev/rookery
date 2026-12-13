@@ -1,0 +1,9 @@
+checkpoint 1
+job foreign.service start done
+job other.service start done
+state foreign.service active running success 0
+state other.service active running success 0
+checkpoint 2
+job foreign.service stop done
+state foreign.service inactive dead success 0
+state other.service inactive dead success 0

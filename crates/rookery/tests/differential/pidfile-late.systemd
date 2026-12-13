@@ -1,0 +1,9 @@
+checkpoint 1
+job late.service start done
+job too-late.service start failed
+state late.service active running success 0
+state too-late.service failed failed timeout 0
+checkpoint 2
+job late.service stop done
+state late.service inactive dead success 0
+state too-late.service failed failed timeout 0

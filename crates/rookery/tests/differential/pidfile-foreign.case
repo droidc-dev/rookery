@@ -1,0 +1,25 @@
+# A PIDFile= naming another unit's process. systemd takes it when the file is owned by root (see
+# systemd.service(5)); rookery has no cgroups to tell whose a process is, and takes only the
+# unit's own.
+--- other.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+ExecStart=/bin/sh -c 'echo $$$$ > @DIR@/other.pid; exec sleep 300'
+--- foreign.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+TimeoutStartSec=1s
+PIDFile=@DIR@/foreign.pid
+ExecStart=/bin/sh -c '(sleep 300 &); cp @DIR@/other.pid @DIR@/foreign.pid'
+--- script
+start other.service
+sleep 300
+start foreign.service
+checkpoint
+stop foreign.service
+checkpoint

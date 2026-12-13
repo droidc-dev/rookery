@@ -1,0 +1,9 @@
+checkpoint 1
+job post-missing.service start failed
+job post.service start done
+state post-missing.service failed failed timeout 0
+state post.service active running success 0
+checkpoint 2
+job post.service stop done
+state post-missing.service failed failed timeout 0
+state post.service inactive dead success 0

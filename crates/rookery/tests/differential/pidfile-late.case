@@ -1,0 +1,25 @@
+# The PIDFile= appears after the start command exited: the start waits for it. Past
+# TimeoutStartSec= the start fails with result timeout.
+--- late.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+PIDFile=@DIR@/late.pid
+ExecStart=/bin/sh -c '(sleep 300 & echo $$! > @DIR@/late.tmp; (sleep 0.5; cp @DIR@/late.tmp @DIR@/late.pid) &)'
+--- too-late.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+TimeoutStartSec=1s
+PIDFile=@DIR@/too-late.pid
+ExecStart=/bin/sh -c '(sleep 300 & echo $$! > @DIR@/too-late.tmp; (sleep 3; cp @DIR@/too-late.tmp @DIR@/too-late.pid) &)'
+--- script
+start late.service
+start too-late.service
+checkpoint
+stop late.service
+checkpoint

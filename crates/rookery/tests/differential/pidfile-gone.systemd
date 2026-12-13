@@ -1,0 +1,7 @@
+checkpoint 1
+job dies-waiting.service start failed
+job gone.service start failed
+job no-pidfile.service start done
+state dies-waiting.service failed failed timeout 0
+state gone.service failed failed protocol 0
+state no-pidfile.service inactive dead success 0

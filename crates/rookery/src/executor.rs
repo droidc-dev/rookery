@@ -217,7 +217,8 @@ pub enum Effect {
         at: Option<Instant>,
     },
     /// `Type=forking`: find the daemon from `pid_file`, or, with `guess`, as the one process left,
-    /// and report it with [`Executor::main_pid_found`].
+    /// and report it with [`Executor::main_pid_found`]. If the unit then still
+    /// [`Executor::awaiting_pid_file`], look again for `pid_file` until it doesn't.
     FindMainPid {
         unit: UnitName,
         pid_file: Option<PathBuf>,
@@ -1699,15 +1700,25 @@ impl Executor {
         self.settled(now)
     }
 
-    /// `Type=forking`: the daemon found for `unit`, if any.
+    /// `Type=forking`: the daemon found for `unit`, if any; `left` is whether the unit has any
+    /// processes. With a `PIDFile=` that names none, the start goes on waiting for it (see
+    /// [`Executor::awaiting_pid_file`]) unless nothing is left, which fails it.
     pub fn main_pid_found(
         &mut self,
         unit: &UnitName,
         pid: Option<u32>,
+        left: bool,
         now: Instant,
     ) -> Vec<Effect> {
-        self.with_service(unit, now, |s| s.main_pid_found(now, pid));
+        self.with_service(unit, now, |s| s.main_pid_found(now, pid, left));
         self.settled(now)
+    }
+
+    /// `Type=forking`: the start of `unit` is waiting for its `PIDFile=` to name the daemon, and
+    /// the manager is to look again (a pid file is read by the manager, not here).
+    #[must_use]
+    pub fn awaiting_pid_file(&self, unit: &UnitName) -> bool {
+        self.service(unit).is_some_and(Service::awaiting_pid_file)
     }
 
     /// `Type=dbus`: `unit` took its `BusName=`. Nothing in this crate watches the bus, so the
@@ -2085,7 +2096,7 @@ mod tests {
         assert!(t.ex.timer(&n("b.service"), t.now).is_empty());
         assert!(t
             .ex
-            .main_pid_found(&n("a.service"), Some(5), t.now)
+            .main_pid_found(&n("a.service"), Some(5), true, t.now)
             .is_empty());
         assert!(t.ex.bus_name_acquired(&n("a.service"), t.now).is_empty());
     }
@@ -2476,10 +2487,20 @@ mod tests {
                 guess: true
             }]
         );
+        // The pid file names nothing yet: the unit's start goes on, and the manager looks again.
+        assert!(!t.ex.awaiting_pid_file(&n("f.service")));
         assert_eq!(
-            show(&t.ex.main_pid_found(&n("f.service"), Some(21), t.now)),
+            show(&t.ex.main_pid_found(&n("f.service"), None, true, t.now)),
+            [] as [String; 0]
+        );
+        assert!(t.ex.awaiting_pid_file(&n("f.service")));
+        assert!(!t.ex.awaiting_pid_file(&n("r.service")));
+        assert!(!t.ex.awaiting_pid_file(&n("nonexistent.service")));
+        assert_eq!(
+            show(&t.ex.main_pid_found(&n("f.service"), Some(21), true, t.now)),
             ["f.service timer off", "f.service start done"]
         );
+        assert!(!t.ex.awaiting_pid_file(&n("f.service")));
         // Kill targets resolve to the pids the lifecycle knows.
         assert_eq!(
             show(&t.ex.spawn_failed(&n("x.service"), Role::Main, t.now)),

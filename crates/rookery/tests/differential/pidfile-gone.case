@@ -1,0 +1,33 @@
+# Nothing of the service is left when its start command exits and PIDFile= names none: the start
+# fails at once, with result protocol. A daemon that is gone only later is waited for until
+# TimeoutStartSec=.
+--- gone.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+TimeoutStartSec=2s
+PIDFile=@DIR@/gone.pid
+ExecStart=/bin/true
+--- dies-waiting.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+TimeoutStartSec=2s
+PIDFile=@DIR@/dies-waiting.pid
+ExecStart=/bin/sh -c '(sleep 0.5 &)'
+--- no-pidfile.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+ExecStart=/bin/true
+--- script
+start gone.service
+start dies-waiting.service
+start no-pidfile.service
+checkpoint
