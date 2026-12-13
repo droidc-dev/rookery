@@ -541,7 +541,9 @@ impl Service {
     /// The manager unloaded the service ([`Service::collectable`], and nothing keeps it): the
     /// next start finds it as freshly loaded, with no starts counted against `StartLimitBurst=`,
     /// no automatic restarts (`NRestarts`) and result `success`, `inactive` even if it had failed.
-    /// That is what [`Service::reset_failed`] forgets too.
+    /// That is what [`Service::reset_failed`] forgets too. A failed service turning inactive here
+    /// returns no action and the executor notes no state change: only units nothing kept
+    /// references are collected, so there is no unit left to react to it.
     pub fn collect(&mut self) {
         self.reset_failed();
     }

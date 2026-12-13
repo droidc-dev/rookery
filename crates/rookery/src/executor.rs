@@ -329,6 +329,11 @@ pub struct Executor {
     jobs: BTreeMap<UnitName, Job>,
     /// For each unit, the units it is ordered against: `true` when it comes first (`Before=`).
     ordering: BTreeMap<UnitName, BTreeSet<(UnitName, bool)>>,
+    /// For each unit, the units it names in any dependency setting: what it keeps loaded
+    /// ([`Executor::collect`]).
+    references: BTreeMap<UnitName, BTreeSet<UnitName>>,
+    /// For each unit named in `OnFailure=` or `OnSuccess=`, the units that name it.
+    handler_of: BTreeMap<UnitName, BTreeSet<UnitName>>,
     next_id: u32,
     effects: Vec<Effect>,
     /// State changes not yet reacted to (see [`Executor::settle`]).
@@ -378,6 +383,8 @@ impl Executor {
             units: BTreeMap::new(),
             jobs: BTreeMap::new(),
             ordering: BTreeMap::new(),
+            references: BTreeMap::new(),
+            handler_of: BTreeMap::new(),
             next_id: 1,
             effects: Vec::new(),
             changes: VecDeque::new(),
@@ -389,7 +396,22 @@ impl Executor {
 
     fn index_ordering(&mut self) {
         self.ordering.clear();
+        self.references.clear();
+        self.handler_of.clear();
         for d in self.graph.dependencies() {
+            self.references
+                .entry(d.from.clone())
+                .or_default()
+                .insert(d.to.clone());
+            if matches!(
+                d.kind,
+                DependencyKind::OnFailure | DependencyKind::OnSuccess
+            ) {
+                self.handler_of
+                    .entry(d.to.clone())
+                    .or_default()
+                    .insert(d.from.clone());
+            }
             let (before, after) = match d.kind {
                 DependencyKind::Before => (&d.from, &d.to),
                 DependencyKind::After => (&d.to, &d.from),
@@ -985,44 +1007,48 @@ impl Executor {
     /// so its starts counted against `StartLimitBurst=`, `NRestarts` and result are gone. rookery
     /// keeps every unit, so it forgets those instead ([`Service::collect`]).
     fn collect(&mut self) {
-        let mut kept: Vec<UnitName> = self.jobs.keys().cloned().collect();
+        // Most passes have nothing to collect: every service is up, coming up or kept by its state.
+        let any = self
+            .units
+            .values()
+            .any(|k| matches!(k, Kind::Service(s) if s.collectable()));
+        if !any {
+            return;
+        }
+        // Kept on their own: units with a job, units that may not go, and units with a job queued
+        // for one of their `OnFailure=`/`OnSuccess=` units.
+        let mut kept: Vec<&UnitName> = self.jobs.keys().collect();
+        for unit in self.jobs.keys() {
+            kept.extend(self.handler_of.get(unit).into_iter().flatten());
+        }
         for (unit, kind) in &self.units {
             let may_go = match kind {
                 Kind::Service(s) => s.collectable(),
                 other => other.active_state() == ActiveState::Inactive,
             };
-            let handler_busy = [DependencyKind::OnFailure, DependencyKind::OnSuccess]
-                .into_iter()
-                .any(|k| {
-                    self.graph
-                        .of(unit, k)
-                        .any(|d| self.jobs.contains_key(&d.to))
-                });
-            if !may_go || handler_busy {
-                kept.push(unit.clone());
+            if !may_go {
+                kept.push(unit);
             }
         }
-        let mut references: BTreeMap<&UnitName, Vec<&UnitName>> = BTreeMap::new();
-        for d in self.graph.dependencies() {
-            references.entry(&d.from).or_default().push(&d.to);
-        }
-        let mut seen: BTreeSet<UnitName> = BTreeSet::new();
+        // And whatever a kept unit references.
+        let mut seen: BTreeSet<&UnitName> = BTreeSet::new();
         while let Some(unit) = kept.pop() {
-            if let Some(others) = references.get(&unit) {
-                kept.extend(
-                    others
-                        .iter()
-                        .filter(|o| !seen.contains(**o))
-                        .map(|&o| o.clone()),
-                );
+            if seen.insert(unit) {
+                kept.extend(self.references.get(unit).into_iter().flatten());
             }
-            seen.insert(unit);
         }
-        for (unit, kind) in &mut self.units {
-            if let Kind::Service(s) = kind {
-                if !seen.contains(unit) && s.collectable() {
-                    s.collect();
-                }
+        let collected: Vec<UnitName> = self
+            .units
+            .iter()
+            .filter(|(u, k)| !seen.contains(u) && matches!(k, Kind::Service(s) if s.collectable()))
+            .map(|(u, _)| u.clone())
+            .collect();
+        for unit in collected {
+            if let Some(Kind::Service(s)) = self.units.get_mut(&unit) {
+                // No `Change`: the service is already down, and a failed one turning inactive here
+                // is what a fresh load shows. Only units nothing kept references are collected, so
+                // no unit is left to react to it (and systemd notifies none either).
+                s.collect();
             }
         }
     }
@@ -1671,6 +1697,47 @@ mod tests {
         t.request("holder.target", JobType::Stop);
         let s = t.ex.service(&n("restarted.service")).unwrap();
         assert_eq!(s.restarts(), 0);
+    }
+
+    /// Collection runs after every event, so it must not cost units x edges: on a graph of a few
+    /// thousand units, starting and stopping some of them stays fast (a generous bound: the
+    /// first, quadratic pass took over 10s here in a debug build).
+    #[test]
+    fn collection_stays_cheap_on_a_large_graph() {
+        const N: usize = 2000;
+        let names: Vec<String> = (0..N).map(|i| format!("s{i}.service")).collect();
+        let bodies: Vec<String> = (0..N)
+            .map(|i| {
+                let next = (i + 1) % N;
+                format!("After=s{next}.service\nOnFailure=s{next}.service\n[Service]\nExecStart=/bin/a\n")
+            })
+            .collect();
+        // One load reaches them all, following `OnFailure=`.
+        let dir = TempDir::new();
+        for (name, body) in names.iter().zip(&bodies) {
+            dir.write(
+                &format!("units/{name}"),
+                &format!("[Unit]\nDefaultDependencies=no\n{body}"),
+            );
+        }
+        let loader = Loader::new(SearchPath::from_dirs([dir.path().join("units")]));
+        let graph = DependencyGraph::load(&loader, &n("s0.service"), Scope::System);
+        assert_eq!(graph.units().len(), N);
+        let facts = SpecContext::for_unit(n("s0.service"), Scope::System);
+        let mut t = T {
+            _dir: dir,
+            ex: Executor::new(graph, Host::default(), facts),
+            now: Instant::now(),
+        };
+        let started = Instant::now();
+        for (i, unit) in names.iter().take(100).enumerate() {
+            let pid = 10 + u32::try_from(i).unwrap();
+            t.up(unit, pid);
+            t.exit(unit, pid, 0);
+            assert_eq!(t.state(unit), "inactive");
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
     }
 
     /// Units without default dependencies unless they ask, and an executor over all of them.
