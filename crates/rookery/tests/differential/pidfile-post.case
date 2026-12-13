@@ -1,0 +1,26 @@
+# The PIDFile= is written by ExecStartPost=, or not at all: the start waits in start-post.
+--- post.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+PIDFile=@DIR@/post.pid
+ExecStart=/bin/sh -c '(sleep 300 & echo $$! > @DIR@/post.tmp)'
+ExecStartPost=/bin/cp @DIR@/post.tmp @DIR@/post.pid
+--- post-missing.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+TimeoutStartSec=1s
+PIDFile=@DIR@/post-missing.pid
+ExecStart=/bin/sh -c '(sleep 300 &)'
+ExecStartPost=/bin/true
+--- script
+start post.service
+start post-missing.service
+checkpoint
+stop post.service
+checkpoint

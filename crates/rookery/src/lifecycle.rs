@@ -255,6 +255,8 @@ pub struct Service {
     configured_deadline: Option<Instant>,
     /// The main process's last exit: code, or signal.
     main_exit: Option<(Option<i32>, Option<i32>)>,
+    /// `Type=forking` with `PIDFile=`: the start waits for the file to name the main process.
+    awaiting_pid_file: bool,
     /// A stop was asked for, so the service doesn't restart on its own.
     stop_requested: bool,
     /// The start got as far as running (`ExecStop=` runs only then).
@@ -301,6 +303,7 @@ impl Service {
             deadline: None,
             configured_deadline: None,
             main_exit: None,
+            awaiting_pid_file: false,
             stop_requested: false,
             started: false,
             start_queued: false,
@@ -632,13 +635,63 @@ impl Service {
         self.take()
     }
 
-    /// `Type=forking`: the daemon the start command left behind, if one was found.
-    pub fn main_pid_found(&mut self, now: Instant, pid: Option<u32>) -> Vec<Action> {
-        if self.state == SubState::Start && self.config.service_type == ServiceType::Forking {
-            self.main_pid = pid;
-            self.enter_start_post(now);
+    /// `Type=forking`: the daemon the start command left behind, if one was found. `left` is
+    /// whether the service has processes left.
+    ///
+    /// With `PIDFile=` and no pid yet (the file isn't there, or names no process of the service),
+    /// the start waits for it, as systemd does, until `TimeoutStartSec=`: [`Service::awaiting_pid_file`]
+    /// says so, and the manager asks again. Only if nothing of the service is left does the start
+    /// fail, with result `protocol`.
+    pub fn main_pid_found(&mut self, now: Instant, pid: Option<u32>, left: bool) -> Vec<Action> {
+        let forking = self.config.service_type == ServiceType::Forking;
+        let waiting = self.awaiting_pid_file && self.state == SubState::StartPost;
+        if forking {
+            // What the manager sees now, rather than a `processes_gone` that came before it saw
+            // the daemon.
+            self.empty = !left;
+        }
+        if forking && waiting {
+            if let Some(pid) = pid {
+                self.awaiting_pid_file = false;
+                self.main_pid = Some(pid);
+                self.enter_running(now);
+            }
+        } else if forking && self.state == SubState::Start {
+            self.awaiting_pid_file = false;
+            match pid {
+                Some(_) => {
+                    self.main_pid = pid;
+                    self.enter_start_post(now);
+                }
+                // Without `ExecStartPost=` nothing else will write the file: wait here, in `start`.
+                None if self.config.pid_file.is_some()
+                    && self.config.exec_start_post.is_empty() =>
+                {
+                    self.await_pid_file(now);
+                }
+                None => self.enter_start_post(now),
+            }
         }
         self.take()
+    }
+
+    /// Whether the start is waiting for `PIDFile=` to name the main process: the manager looks
+    /// again, and reports with [`Service::main_pid_found`].
+    #[must_use]
+    pub fn awaiting_pid_file(&self) -> bool {
+        self.awaiting_pid_file && matches!(self.state, SubState::Start | SubState::StartPost)
+    }
+
+    /// The main pid is unknown, with a `PIDFile=` to name it: wait, unless there is nothing left
+    /// of the service to name.
+    fn await_pid_file(&mut self, now: Instant) {
+        if self.empty {
+            self.awaiting_pid_file = false;
+            self.fail(ServiceResult::Protocol);
+            self.enter_signal(now, SubState::StopSigterm);
+        } else {
+            self.awaiting_pid_file = true;
+        }
     }
 
     /// `Type=dbus`: the service took its `BusName=`.
@@ -837,6 +890,7 @@ impl Service {
         self.running_since = None;
         self.result = ServiceResult::Success;
         self.main_exit = None;
+        self.awaiting_pid_file = false;
         self.stop_requested = false;
         self.restarting = false;
         self.started = false;
@@ -1083,6 +1137,14 @@ impl Service {
     }
 
     fn enter_running(&mut self, now: Instant) {
+        if self.config.service_type == ServiceType::Forking
+            && self.config.pid_file.is_some()
+            && self.main_pid.is_none()
+            && self.main_exit.is_none()
+        {
+            self.await_pid_file(now);
+            return;
+        }
         self.started = true;
         self.set_deadline(None);
         self.finish_job(JobResult::Done);
@@ -1578,7 +1640,7 @@ mod tests {
         assert_eq!(t.start(), ["timer 90", "spawn control /bin/daemon"]);
         t.spawned(Role::Control, 100);
         assert_eq!(t.exit(100, 0), ["find main pid"]);
-        let a = t.service.main_pid_found(t.now, Some(101));
+        let a = t.service.main_pid_found(t.now, Some(101), true);
         assert_eq!(t.show(a), ["timer off", "job Done"]);
         assert_eq!(t.service.main_pid(), Some(101));
         assert_eq!(t.state(), "running");
@@ -1588,7 +1650,7 @@ mod tests {
         t.start();
         t.spawned(Role::Control, 100);
         t.exit(100, 0);
-        t.service.main_pid_found(t.now, None);
+        t.service.main_pid_found(t.now, None, true);
         assert_eq!(t.state(), "running");
         assert_eq!(t.gone(), [] as [String; 0]);
         assert_eq!(t.state(), "dead");
@@ -1606,7 +1668,7 @@ mod tests {
         assert_eq!(t.start(), ["timer 90", "spawn main /bin/main (fork)"]);
         assert_eq!(t.spawned(Role::Main, 100), [] as [String; 0]);
         // Not a forking service: a found pid means nothing.
-        let a = t.service.main_pid_found(t.now, Some(5));
+        let a = t.service.main_pid_found(t.now, Some(5), true);
         assert_eq!(a, []);
         let a = t.service.bus_name_acquired(t.now);
         assert_eq!(t.show(a), ["spawn control /bin/post"]);
@@ -1615,7 +1677,7 @@ mod tests {
         // Out of turn, these do nothing.
         let a = t.service.bus_name_acquired(t.now);
         assert_eq!(a, []);
-        let a = t.service.main_pid_found(t.now, Some(5));
+        let a = t.service.main_pid_found(t.now, Some(5), true);
         assert_eq!(a, []);
         assert_eq!(t.service.main_pid(), Some(100));
 
@@ -1627,13 +1689,146 @@ mod tests {
         // The bus name is no forking service's business.
         let a = t.service.bus_name_acquired(t.now);
         assert_eq!(a, []);
-        t.service.main_pid_found(t.now, Some(101));
+        t.service.main_pid_found(t.now, Some(101), true);
         t.spawned(Role::Control, 102);
         t.exit(102, 0);
         assert_eq!(t.state(), "running");
-        let a = t.service.main_pid_found(t.now, Some(7));
+        let a = t.service.main_pid_found(t.now, Some(7), true);
         assert_eq!(a, []);
         assert_eq!(t.service.main_pid(), Some(101));
+    }
+
+    #[test]
+    fn a_pid_file_that_names_nothing_is_waited_for_until_the_start_times_out() {
+        let mut t = service("Type=forking\nPIDFile=/run/a.pid\nExecStart=/bin/daemon\n");
+        assert_eq!(t.start(), ["timer 90", "spawn control /bin/daemon"]);
+        t.spawned(Role::Control, 100);
+        assert_eq!(t.exit(100, 0), ["find main pid"]);
+        // Not there yet: the start waits, in `start`, with the timeout running.
+        assert!(!t.service.awaiting_pid_file());
+        let a = t.service.main_pid_found(t.now, None, true);
+        assert_eq!(a, []);
+        assert!(t.service.awaiting_pid_file());
+        assert_eq!(t.state(), "start");
+        assert_eq!(t.service.active_state(), ActiveState::Activating);
+        // Still not, and the daemon going away on its own isn't the manager's concern here.
+        assert_eq!(t.service.main_pid_found(t.now, None, true), []);
+        assert_eq!(t.gone(), [] as [String; 0]);
+        assert_eq!(t.state(), "start");
+        // There it is.
+        let a = t.service.main_pid_found(t.now, Some(101), true);
+        assert_eq!(t.show(a), ["timer off", "job Done"]);
+        assert_eq!(t.state(), "running");
+        assert_eq!(t.service.main_pid(), Some(101));
+        assert!(!t.service.awaiting_pid_file());
+
+        // Never: the start times out.
+        let mut t = service("Type=forking\nPIDFile=/run/a.pid\nExecStart=/bin/daemon\n");
+        t.start();
+        t.spawned(Role::Control, 100);
+        t.exit(100, 0);
+        t.service.main_pid_found(t.now, None, true);
+        assert!(t.service.awaiting_pid_file());
+        t.timer(90.0);
+        assert_eq!(t.service.result(), ServiceResult::Timeout);
+        assert_eq!(t.state(), "stop-sigterm");
+        assert!(!t.service.awaiting_pid_file());
+
+        // A stop asked for meanwhile ends the wait.
+        let mut t = service("Type=forking\nPIDFile=/run/a.pid\nExecStart=/bin/daemon\n");
+        t.start();
+        t.spawned(Role::Control, 100);
+        t.exit(100, 0);
+        t.service.main_pid_found(t.now, None, true);
+        t.stop();
+        assert!(!t.service.awaiting_pid_file());
+        assert_eq!(t.service.main_pid_found(t.now, Some(101), true), []);
+        assert_eq!(t.service.main_pid(), None);
+    }
+
+    #[test]
+    fn a_start_that_leaves_nothing_for_its_pid_file_to_name_fails_with_protocol() {
+        let mut t = service("Type=forking\nPIDFile=/run/a.pid\nExecStart=/bin/daemon\n");
+        t.start();
+        t.spawned(Role::Control, 100);
+        t.exit(100, 0);
+        t.service.main_pid_found(t.now, None, false);
+        assert_eq!(t.service.result(), ServiceResult::Protocol);
+        assert_eq!(t.state(), "failed");
+        assert!(!t.service.awaiting_pid_file());
+
+        // The same with nothing named and `left` as the manager sees it: a `processes_gone` that
+        // came earlier, before it saw the daemon, doesn't count.
+        let mut t = service("Type=forking\nPIDFile=/run/a.pid\nExecStart=/bin/daemon\n");
+        t.start();
+        t.spawned(Role::Control, 100);
+        t.gone();
+        t.exit(100, 0);
+        t.service.main_pid_found(t.now, None, true);
+        assert_eq!(t.service.result(), ServiceResult::Success);
+        assert!(t.service.awaiting_pid_file());
+
+        // Without a `PIDFile=` a daemon that is gone is not a protocol failure: the service is
+        // up as long as there is anything of it, and then it is done.
+        let mut t = service("Type=forking\nExecStart=/bin/daemon\n");
+        t.start();
+        t.spawned(Role::Control, 100);
+        t.exit(100, 0);
+        let a = t.service.main_pid_found(t.now, None, false);
+        assert_eq!(t.show(a), ["timer off", "job Done"]);
+        assert_eq!(t.service.result(), ServiceResult::Success);
+        assert_eq!(t.state(), "dead");
+    }
+
+    #[test]
+    fn a_pid_file_that_exec_start_post_writes_is_waited_for_in_start_post() {
+        let mut t = service(
+            "Type=forking\nPIDFile=/run/a.pid\nExecStart=/bin/daemon\nExecStartPost=/bin/post\n",
+        );
+        t.start();
+        t.spawned(Role::Control, 100);
+        t.exit(100, 0);
+        // Not there yet, but `ExecStartPost=` may write it: it runs.
+        let a = t.service.main_pid_found(t.now, None, true);
+        assert_eq!(t.show(a), ["spawn control /bin/post"]);
+        assert_eq!(t.state(), "start-post");
+        assert!(!t.service.awaiting_pid_file());
+        t.spawned(Role::Control, 101);
+        assert_eq!(t.exit(101, 0), [] as [String; 0]);
+        assert_eq!(t.state(), "start-post");
+        assert!(t.service.awaiting_pid_file());
+        assert_eq!(t.service.active_state(), ActiveState::Activating);
+        let a = t.service.main_pid_found(t.now, Some(102), true);
+        assert_eq!(t.show(a), ["timer off", "job Done"]);
+        assert_eq!(t.state(), "running");
+        assert_eq!(t.service.main_pid(), Some(102));
+        assert!(!t.service.awaiting_pid_file());
+
+        // Found at once, `ExecStartPost=` runs as it always did.
+        let mut t = service(
+            "Type=forking\nPIDFile=/run/a.pid\nExecStart=/bin/daemon\nExecStartPost=/bin/post\n",
+        );
+        t.start();
+        t.spawned(Role::Control, 100);
+        t.exit(100, 0);
+        t.service.main_pid_found(t.now, Some(102), true);
+        t.spawned(Role::Control, 101);
+        assert_eq!(t.exit(101, 0), ["timer off", "job Done"]);
+        assert_eq!(t.state(), "running");
+
+        // A daemon that was found and died while `ExecStartPost=` ran isn't waited for again.
+        let mut t = service(
+            "Type=forking\nPIDFile=/run/a.pid\nExecStart=/bin/daemon\nExecStartPost=/bin/post\n",
+        );
+        t.start();
+        t.spawned(Role::Control, 100);
+        t.exit(100, 0);
+        t.service.main_pid_found(t.now, Some(102), true);
+        t.spawned(Role::Control, 101);
+        t.killed(102, 9);
+        t.exit(101, 0);
+        assert_eq!(t.service.result(), ServiceResult::Signal);
+        assert!(!t.service.awaiting_pid_file());
     }
 
     #[test]

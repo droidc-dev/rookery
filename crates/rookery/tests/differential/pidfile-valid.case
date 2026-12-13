@@ -1,0 +1,26 @@
+# Type=forking with PIDFile=: the daemon the file names is the main process. A daemon that exits
+# ends the service, one that stays is stopped with it.
+--- valid.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+PIDFile=@DIR@/valid.pid
+ExecStart=/bin/sh -c '(sleep 300 & echo $$! > @DIR@/valid.pid); echo "%n started" >> @LOG@'
+--- exits.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+PIDFile=@DIR@/exits.pid
+ExecStart=/bin/sh -c '(sleep 1 & echo $$! > @DIR@/exits.pid); echo "%n started" >> @LOG@'
+--- script
+start valid.service
+start exits.service
+checkpoint
+sleep 1500
+checkpoint
+stop valid.service
+checkpoint

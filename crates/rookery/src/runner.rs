@@ -15,17 +15,20 @@
 //! `systemd1` on D-Bus.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Read as _};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::fs::OFlags;
 
 use crate::condition::Host;
 use crate::exec::{self, ExecContext};
 use crate::executor::{Effect, Executor, JobInfo, JobResult, KillTarget};
 use crate::graph::DependencyGraph;
 use crate::job::{JobMode, JobType, Transaction, TransactionError};
+use crate::lifecycle::SubState;
 use crate::name::UnitName;
 use crate::notify::NotifySocket;
 use crate::paths::Scope;
@@ -69,6 +72,13 @@ pub struct Runner {
     timers: BTreeMap<UnitName, Instant>,
     /// Job timeouts, by job id.
     job_timers: BTreeMap<u32, Instant>,
+    /// Units whose start may wait for a `PIDFile=` to name the daemon, looked at again on each step
+    /// while they are starting.
+    ///
+    /// A start whose command left nothing behind at first look is not failed on that look: the
+    /// kernel may not have shown the daemon as the unit's yet (it was forked an instant ago), so
+    /// the entry holds the time to look once more.
+    pid_waits: BTreeMap<UnitName, Option<Instant>>,
     finished: Vec<(JobInfo, JobResult)>,
     log: Vec<String>,
 }
@@ -100,6 +110,7 @@ impl Runner {
             invocations: BTreeMap::new(),
             timers: BTreeMap::new(),
             job_timers: BTreeMap::new(),
+            pid_waits: BTreeMap::new(),
             finished: Vec::new(),
             log: Vec::new(),
         })
@@ -182,11 +193,12 @@ impl Runner {
         if let Some(next) = self.timers.values().chain(self.job_timers.values()).min() {
             wait = wait.min(next.saturating_duration_since(now));
         }
-        if !self.tracker.is_idle() {
+        if !self.tracker.is_idle() || !self.pid_waits.is_empty() {
             wait = wait.min(TICK);
         }
         self.wait(wait);
         self.handle_processes();
+        self.retry_pid_files();
         self.handle_notifications();
         self.handle_timers();
     }
@@ -217,6 +229,42 @@ impl Runner {
                 } => self.executor.exited(&unit, pid, code, signal, now),
                 crate::track::Event::Gone(unit) => self.executor.processes_gone(&unit, now),
             };
+            self.apply(effects);
+        }
+    }
+
+    /// Looks again for the `PIDFile=`s that starts are waiting for (systemd watches them with
+    /// inotify; here they are read on the tick), and forgets the units that are done starting.
+    fn retry_pid_files(&mut self) {
+        let now = Instant::now();
+        for (unit, settle) in self.pid_waits.clone() {
+            let state = self
+                .executor
+                .service(&unit)
+                .map(|s| (s.state(), s.config().pid_file.clone()));
+            let Some((SubState::Start | SubState::StartPost, Some(path))) = state else {
+                self.pid_waits.remove(&unit);
+                continue;
+            };
+            if let Some(at) = settle {
+                // The first look found nothing of the unit left; this is the second.
+                if now < at {
+                    continue;
+                }
+                let pid = self.read_pid_file(&unit, &path, true);
+                let left = !self.tracker.pids(&unit).is_empty();
+                self.pid_waits.insert(unit.clone(), None);
+                let effects = self.executor.main_pid_found(&unit, pid, left, now);
+                self.apply(effects);
+                continue;
+            }
+            if !self.executor.awaiting_pid_file(&unit) {
+                continue;
+            }
+            let Some(pid) = self.read_pid_file(&unit, &path, false) else {
+                continue;
+            };
+            let effects = self.executor.main_pid_found(&unit, Some(pid), true, now);
             self.apply(effects);
         }
     }
@@ -366,8 +414,15 @@ impl Runner {
                     pid_file,
                     guess,
                 } => {
+                    let has_file = pid_file.is_some();
                     let pid = self.find_main_pid(&unit, pid_file, guess);
-                    self.executor.main_pid_found(&unit, pid, now)
+                    let left = !self.tracker.pids(&unit).is_empty();
+                    if has_file && pid.is_none() && !left {
+                        self.pid_waits.insert(unit, Some(now + TICK));
+                        continue;
+                    }
+                    self.pid_waits.insert(unit.clone(), None);
+                    self.executor.main_pid_found(&unit, pid, left, now)
                 }
                 Effect::JobTimer { job, at } => {
                     match at {
@@ -398,27 +453,7 @@ impl Runner {
         guess: bool,
     ) -> Option<u32> {
         if let Some(path) = pid_file {
-            let pid = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|t| t.trim().parse::<u32>().ok())
-                .filter(|p| *p > 0);
-            match pid {
-                // Only a process of the unit's own, never just any live pid, which would then be
-                // signalled and reaped as the unit's.
-                Some(pid) => {
-                    if self.tracker.adopt(unit, pid) {
-                        return Some(pid);
-                    }
-                    self.log.push(format!(
-                        "{unit}: PID {pid} in {} is not running or not one of the unit's processes",
-                        path.display()
-                    ));
-                }
-                None => self
-                    .log
-                    .push(format!("{unit}: no PID in {}", path.display())),
-            }
-            return None;
+            return self.read_pid_file(unit, &path, true);
         }
         if !guess {
             return None;
@@ -427,5 +462,180 @@ impl Runner {
             [pid] => Some(*pid),
             _ => None,
         }
+    }
+
+    /// The pid `path` names, if it is one of `unit`'s processes. Only a process of the unit's own,
+    /// never just any live pid, which would then be signalled and reaped as the unit's (systemd
+    /// takes any pid from a file owned by root; there is no cgroup here to tell them apart).
+    /// `log` says why not, once per wait.
+    fn read_pid_file(&mut self, unit: &UnitName, path: &Path, log: bool) -> Option<u32> {
+        let refusal = match read_pid(path) {
+            Err(PidFileError::Missing) => format!(
+                "Can't open PID file '{}' (yet?) after start",
+                path.display()
+            ),
+            Err(PidFileError::Invalid(why)) => format!(
+                "Failed to create reference to PID from file '{}': {why}",
+                path.display()
+            ),
+            Ok(pid) if self.tracker.adopt(unit, pid) => return Some(pid),
+            Ok(pid) => format!(
+                "PID {pid} in '{}' is not running or not one of the unit's processes, refusing",
+                path.display()
+            ),
+        };
+        if log {
+            self.log.push(format!("{unit}: {refusal}"));
+        }
+        None
+    }
+}
+
+/// Why a `PIDFile=` names no pid.
+#[derive(Debug, PartialEq, Eq)]
+enum PidFileError {
+    /// There is no such file (yet).
+    Missing,
+    Invalid(&'static str),
+}
+
+/// How much of a pid file is read: a pid is ten digits.
+const PID_FILE_MAX: u64 = 64;
+
+/// The pid in the first line of the file at `path`, as systemd reads it: decimal digits (a leading
+/// `+` is let through) and the line's end, nothing else around them. The file is opened without
+/// blocking (a FIFO is no pid file), has to be a regular file, and is read only so far.
+fn read_pid(path: &Path) -> Result<u32, PidFileError> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NONBLOCK | OFlags::CLOEXEC).bits() as i32)
+        .open(path)
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => PidFileError::Missing,
+            _ => PidFileError::Invalid("can't be opened"),
+        })?;
+    if !file
+        .metadata()
+        .map_err(|_| PidFileError::Invalid("can't be examined"))?
+        .is_file()
+    {
+        return Err(PidFileError::Invalid("not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(PID_FILE_MAX)
+        .read_to_end(&mut bytes)
+        .map_err(|_| PidFileError::Invalid("can't be read"))?;
+    parse_pid(&bytes)
+}
+
+fn parse_pid(bytes: &[u8]) -> Result<u32, PidFileError> {
+    let line = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let digits = line.strip_prefix(b"+").unwrap_or(line);
+    let text = std::str::from_utf8(digits)
+        .ok()
+        .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or(PidFileError::Invalid("not a pid"))?;
+    match text.parse::<u32>() {
+        Ok(pid) if pid > 0 && i32::try_from(pid).is_ok() => Ok(pid),
+        _ => Err(PidFileError::Invalid("not a pid")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn invalid() -> Result<u32, PidFileError> {
+        Err(PidFileError::Invalid("not a pid"))
+    }
+
+    #[test]
+    fn a_pid_is_the_digits_of_the_first_line() {
+        assert_eq!(parse_pid(b"123"), Ok(123));
+        assert_eq!(parse_pid(b"123\n"), Ok(123));
+        assert_eq!(parse_pid(b"123\r\n"), Ok(123));
+        assert_eq!(parse_pid(b"123\nthe rest\n"), Ok(123));
+        assert_eq!(parse_pid(b"+123\n"), Ok(123));
+        assert_eq!(parse_pid(b"1\n"), Ok(1));
+        assert_eq!(parse_pid(b"2147483647\n"), Ok(2_147_483_647));
+        for bad in [
+            &b""[..],
+            b"\n",
+            b"\r\n",
+            b"+\n",
+            b"0\n",
+            b"-1\n",
+            b"++1\n",
+            b" 123\n",
+            b"123 \n",
+            b"\t123\n",
+            b"12a\n",
+            b"1 2\n",
+            b"x\n123\n",
+            b"\n123\n",
+            b"2147483648\n",
+            b"4294967296\n",
+            b"99999999999999999999\n",
+            b"\xff1\n",
+        ] {
+            assert_eq!(parse_pid(bad), invalid(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_pid_file_is_read_without_blocking_and_only_so_far() {
+        let dir = std::env::temp_dir().join(format!("rookery-pidfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.pid");
+
+        assert_eq!(read_pid(&file), Err(PidFileError::Missing));
+        std::fs::write(&file, "4242\n").unwrap();
+        assert_eq!(read_pid(&file), Ok(4242));
+        // A symlink to a pid file is read through, as systemd does.
+        let link = dir.join("link.pid");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(read_pid(&link), Ok(4242));
+        // Only the start of a long file is read: no pid has so many digits.
+        std::fs::write(&file, "1".repeat(100_000)).unwrap();
+        assert_eq!(read_pid(&file), invalid());
+        std::fs::write(&file, format!("7\n{}", "x".repeat(100_000))).unwrap();
+        assert_eq!(read_pid(&file), Ok(7));
+        // The line may end at the limit, not beyond it.
+        std::fs::write(&file, format!("{}\n", "1".repeat(PID_FILE_MAX as usize))).unwrap();
+        assert_eq!(read_pid(&file), invalid());
+        // Not a regular file: a directory, and a FIFO nobody writes to, which would block a
+        // plain open.
+        assert_eq!(
+            read_pid(&dir),
+            Err(PidFileError::Invalid("not a regular file"))
+        );
+        let fifo = dir.join("fifo.pid");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            read_pid(&fifo),
+            Err(PidFileError::Invalid("not a regular file"))
+        );
+        // A file that can't be opened is no pid file either.
+        let hidden = dir.join("hidden.pid");
+        std::fs::write(&hidden, "1").unwrap();
+        std::fs::set_permissions(&hidden, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .unwrap();
+        let readable = std::fs::File::open(&hidden).is_ok(); // running as root
+        if !readable {
+            assert_eq!(
+                read_pid(&hidden),
+                Err(PidFileError::Invalid("can't be opened"))
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

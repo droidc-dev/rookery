@@ -1,0 +1,65 @@
+# A PIDFile= that names no process of the service: the start waits for it until TimeoutStartSec=,
+# and fails with result timeout. systemd reads the first line and takes only decimal digits.
+--- garbage.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+TimeoutStartSec=1s
+PIDFile=@DIR@/garbage.pid
+ExecStart=/bin/sh -c '(sleep 300 &); echo garbage > @DIR@/garbage.pid'
+--- stale.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+TimeoutStartSec=1s
+PIDFile=@DIR@/stale.pid
+ExecStart=/bin/sh -c '(sleep 300 &); echo 4194300 > @DIR@/stale.pid'
+--- empty.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+TimeoutStartSec=1s
+PIDFile=@DIR@/empty.pid
+ExecStart=/bin/sh -c '(sleep 300 &); : > @DIR@/empty.pid'
+--- spaces.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+TimeoutStartSec=1s
+PIDFile=@DIR@/spaces.pid
+ExecStart=/bin/sh -c '(sleep 300 & echo " $$! " > @DIR@/spaces.pid)'
+--- missing.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+TimeoutStartSec=1s
+PIDFile=@DIR@/missing.pid
+ExecStart=/bin/sh -c '(sleep 300 &)'
+--- lines.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=forking
+PIDFile=@DIR@/lines.pid
+ExecStart=/bin/sh -c '(sleep 300 & echo $$! > @DIR@/lines.pid; echo not a pid >> @DIR@/lines.pid)'
+--- script
+start garbage.service
+start stale.service
+start empty.service
+start spaces.service
+start missing.service
+start lines.service
+checkpoint
+stop lines.service
+checkpoint

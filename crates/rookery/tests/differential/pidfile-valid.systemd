@@ -1,0 +1,14 @@
+checkpoint 1
+job exits.service start done
+job valid.service start done
+order 1 valid.service started
+order 2 exits.service started
+state exits.service active running success 0
+state valid.service active running success 0
+checkpoint 2
+state exits.service inactive dead success 0
+state valid.service active running success 0
+checkpoint 3
+job valid.service stop done
+state exits.service inactive dead success 0
+state valid.service inactive dead success 0

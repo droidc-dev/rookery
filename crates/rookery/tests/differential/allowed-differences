@@ -20,3 +20,15 @@ requires-failed 1 - job needs-unordered.service start dependency # #39
 start-limit 1 - job crash.service start failed # #41
 start-limit 2 - job crash.service start failed # #41
 start-limit-restart 2 - job loop.service start failed # #41
+
+# A PIDFile= naming another unit's process: systemd takes it from a file owned by root, while
+# rookery has no cgroups to tell whose a process is and takes only the unit's own, so the start
+# times out. (systemd then stops the other unit's process with this one.)
+pidfile-foreign 1 + job foreign.service start failed # by design: only the unit's own processes
+pidfile-foreign 1 - job foreign.service start done # by design: only the unit's own processes
+pidfile-foreign 1 + state foreign.service failed failed timeout 0 # by design: only the unit's own processes
+pidfile-foreign 1 - state foreign.service active running success 0 # by design: only the unit's own processes
+pidfile-foreign 2 + state foreign.service failed failed timeout 0 # by design: only the unit's own processes
+pidfile-foreign 2 - state foreign.service inactive dead success 0 # by design: only the unit's own processes
+pidfile-foreign 2 + state other.service active running success 0 # by design: only the unit's own processes
+pidfile-foreign 2 - state other.service inactive dead success 0 # by design: only the unit's own processes

@@ -11,8 +11,8 @@ publish = false
 [dependencies]
 # The notify socket: credentials and descriptors passed with datagrams (std has neither); the
 # spawner and process tracking: setsid, NoNewPrivileges, the subreaper, waitpid, signals and pidfds;
-# the runner's poll.
-rustix = { version = "1", features = ["event", "net", "process", "thread"] }
+# the runner's poll and its read of a `PIDFile=`.
+rustix = { version = "1", features = ["event", "fs", "net", "process", "thread"] }
 
 [dev-dependencies]
 # The notify end-to-end test's helper reads CLOCK_MONOTONIC for `MONOTONIC_USEC=`.

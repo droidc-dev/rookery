@@ -1,0 +1,21 @@
+checkpoint 1
+job empty.service start failed
+job garbage.service start failed
+job lines.service start done
+job missing.service start failed
+job spaces.service start failed
+job stale.service start failed
+state empty.service failed failed timeout 0
+state garbage.service failed failed timeout 0
+state lines.service active running success 0
+state missing.service failed failed timeout 0
+state spaces.service failed failed timeout 0
+state stale.service failed failed timeout 0
+checkpoint 2
+job lines.service stop done
+state empty.service failed failed timeout 0
+state garbage.service failed failed timeout 0
+state lines.service inactive dead success 0
+state missing.service failed failed timeout 0
+state spaces.service failed failed timeout 0
+state stale.service failed failed timeout 0
