@@ -208,6 +208,10 @@ jobs:
 
   # Bionic builds with the NDK, as droidc builds its Android binary (NDK r27c, API 26). Android's app
   # seccomp filter has no legacy syscalls on x86_64, so this is the build that runs there, not musl.
+  # This job is in `ci-ok`'s needs (so it is required through `CI result`): the NDK and API level
+  # are pinned and it has no network-dependent step beyond the toolchain downloads, and it has been
+  # green on every run since the workspace landed. If it ever turns flaky, drop it from `needs`
+  # rather than the check.
   android:
     name: Android cross-compile (aarch64, x86_64)
     needs: detect
@@ -232,6 +236,12 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: cargo ndk -t arm64-v8a -t x86_64 --platform 26 build --release --workspace
+      # The tests too, so a change that breaks them only on bionic fails here; nightly.yml runs them
+      # in an emulator.
+      - name: Compile the tests for both ABIs
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: cargo ndk -t arm64-v8a -t x86_64 --platform 26 build --workspace --tests
       - name: Check the binaries
         run: |
           mkdir -p dist

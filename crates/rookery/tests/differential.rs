@@ -67,7 +67,12 @@ const JOB_DEADLINE: Duration = Duration::from_secs(30);
 const DEFAULT_IMAGE: &str = "localhost/rookery-differential-systemd";
 
 fn cases_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/differential")
+    // The Android job runs this binary on a device, where the build machine's manifest directory
+    // doesn't exist, and copies the cases there.
+    match std::env::var_os("ROOKERY_DIFF_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/differential"),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -307,11 +312,8 @@ fn state_line(r: &Runner, unit: &str) -> String {
 
 fn run_rookery(case: &Case) -> Trace {
     // Short enough for the notify socket's path.
-    let dir = PathBuf::from(format!(
-        "/tmp/rookery-diff-{}-{}",
-        std::process::id(),
-        case.name
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("rookery-diff-{}-{}", std::process::id(), case.name));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("units")).unwrap();
     let log = dir.join("log");

@@ -42,10 +42,11 @@ Inside a distrobox, set `ROOKERY_DIFF_PODMAN="distrobox-host-exec podman"`. The 
 
 CI (`.github/workflows/ci.yml`) also builds static musl binaries for x86_64 and aarch64 with
 `cargo zigbuild`, cross-compiles for `aarch64-linux-android` and `x86_64-linux-android` with
-`cargo ndk` (NDK r27c, API 26), and runs `cargo deny check` against [`deny.toml`](deny.toml). If you
+`cargo ndk` (NDK r27c, API 26; the library, its binaries and its tests compile for both),
+and runs `cargo deny check` against [`deny.toml`](deny.toml). If you
 touch those builds or add a dependency, run the matching job's commands. CodeQL, OpenSSF Scorecard,
 the PR title and workflow lint (`qa.yml`) and mutation testing on changed lines also run on PRs;
-fuzzing and a full mutation run are nightly, and file their findings as `nightly` issues.
+fuzzing, a full mutation run and the tests in an Android x86_64 emulator (report-only) are nightly; the first two file their findings as `nightly` issues.
 
 ## Pull requests
 
