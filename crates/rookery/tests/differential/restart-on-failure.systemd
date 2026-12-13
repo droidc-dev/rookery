@@ -1,0 +1,9 @@
+checkpoint 1
+job flaky.service start done
+order 1 flaky.service run 1
+order 2 flaky.service run 2
+order 3 flaky.service run 3
+state flaky.service active running success 2
+checkpoint 2
+job flaky.service stop done
+state flaky.service inactive dead success 0

@@ -1,0 +1,13 @@
+checkpoint 1
+job flapper.service start done
+job flapper.service start failed
+job keeper.service start done
+order 1 flapper.service run
+order 2 flapper.service run
+order 3 flapper.service run
+state flapper.service failed failed start-limit-hit 0
+state keeper.service active exited success 0
+checkpoint 2
+job keeper.service stop done
+state flapper.service failed failed start-limit-hit 0
+state keeper.service inactive dead success 0

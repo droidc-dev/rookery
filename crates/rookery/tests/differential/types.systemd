@@ -1,0 +1,30 @@
+checkpoint 1
+job all.target start done
+job exec.service start done
+job fails.service start failed
+job forking.service start done
+job keep.service start done
+job once.service start done
+job simple.service start done
+order 1 keep.service start
+order 2 once.service start
+state all.target active active
+state exec.service active running success 0
+state fails.service failed failed exit-code 0
+state forking.service active running success 0
+state keep.service active exited success 0
+state once.service inactive dead success 0
+state simple.service active running success 0
+checkpoint 2
+job exec.service stop done
+job forking.service stop done
+job keep.service stop done
+job simple.service stop done
+order 3 keep.service stop
+state all.target active active
+state exec.service inactive dead success 0
+state fails.service failed failed exit-code 0
+state forking.service inactive dead success 0
+state keep.service inactive dead success 0
+state once.service inactive dead success 0
+state simple.service inactive dead success 0

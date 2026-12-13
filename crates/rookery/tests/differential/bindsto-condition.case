@@ -1,0 +1,35 @@
+# BindsTo= a unit whose start a condition skips, with and without After= on it (#34).
+--- dep.service
+[Unit]
+DefaultDependencies=no
+ConditionPathExists=/nonexistent/rookery-differential
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- bound-after.service
+[Unit]
+DefaultDependencies=no
+BindsTo=dep.service
+After=dep.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'echo "%n start" >> @LOG@'
+ExecStart=/bin/sleep 300
+--- bound-unordered.service
+[Unit]
+DefaultDependencies=no
+BindsTo=dep.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sleep 300
+--- script
+start bound-after.service
+settle
+checkpoint
+start bound-unordered.service
+settle
+checkpoint

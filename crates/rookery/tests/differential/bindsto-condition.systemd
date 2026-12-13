@@ -1,0 +1,13 @@
+checkpoint 1
+job bound-after.service start dependency
+job dep.service start done
+state bound-after.service inactive dead success 0
+state bound-unordered.service inactive dead success 0
+state dep.service inactive dead success 0
+checkpoint 2
+job bound-unordered.service start done
+job bound-unordered.service stop done
+job dep.service start done
+state bound-after.service inactive dead success 0
+state bound-unordered.service inactive dead success 0
+state dep.service inactive dead success 0

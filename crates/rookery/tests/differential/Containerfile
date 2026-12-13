@@ -1,0 +1,10 @@
+# The real systemd the differential test (tests/differential.rs) compares rookery with. It runs only
+# as a throwaway container (`podman run --rm`), never on the host:
+#
+#   podman build -t localhost/rookery-differential-systemd crates/rookery/tests/differential
+#
+# Fedora's base image has no systemd, and ubi-init needs a signature some hosts' policies reject.
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf -y install --setopt=install_weak_deps=False systemd && dnf clean all
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

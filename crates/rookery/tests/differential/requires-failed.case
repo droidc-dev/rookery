@@ -1,0 +1,37 @@
+# A failing requirement. The unit ordered after it never runs and its job ends `dependency`; the
+# one that isn't runs alongside, and (still running when the requirement fails) its job ends
+# `dependency` too while the unit itself comes up.
+--- base.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@; exit 1'
+--- needs-after.service
+[Unit]
+DefaultDependencies=no
+Requires=base.service
+After=base.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- needs-unordered.service
+[Unit]
+DefaultDependencies=no
+Requires=base.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sleep 0.2
+--- top.target
+[Unit]
+DefaultDependencies=no
+Wants=needs-after.service needs-unordered.service
+--- script
+start top.target
+settle
+checkpoint

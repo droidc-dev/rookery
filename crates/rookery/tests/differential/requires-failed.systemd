@@ -1,0 +1,10 @@
+checkpoint 1
+job base.service start failed
+job needs-after.service start dependency
+job needs-unordered.service start dependency
+job top.target start done
+order 1 base.service start
+state base.service failed failed exit-code 0
+state needs-after.service inactive dead success 0
+state needs-unordered.service active exited success 0
+state top.target active active

@@ -1,0 +1,18 @@
+checkpoint 1
+job daemon.service start done
+order 1 daemon.service start
+state daemon.service active running success 0
+state hook.service inactive dead success 0
+checkpoint 2
+job daemon.service restart done
+job hook.service start done
+order 2 hook.service run
+order 3 daemon.service start
+state daemon.service active running success 0
+state hook.service inactive dead success 0
+checkpoint 3
+job daemon.service stop done
+job hook.service start done
+order 4 hook.service run
+state daemon.service inactive dead success 0
+state hook.service inactive dead success 0

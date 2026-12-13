@@ -1,0 +1,53 @@
+# After=/Before= order the starts (the sleeps would reverse them otherwise); stopping a requirement
+# stops what requires it first, in reverse order.
+--- a.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'echo "%n stop" >> @LOG@'
+--- b.service
+[Unit]
+DefaultDependencies=no
+Requires=a.service
+After=a.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- c.service
+[Unit]
+DefaultDependencies=no
+Requires=b.service
+After=b.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- d.service
+[Unit]
+DefaultDependencies=no
+Before=a.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.2; echo "%n start" >> @LOG@'
+--- top.target
+[Unit]
+DefaultDependencies=no
+Wants=c.service d.service
+--- script
+start top.target
+settle
+checkpoint
+stop a.service
+settle
+checkpoint

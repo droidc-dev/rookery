@@ -24,7 +24,20 @@ cargo test --workspace
 ```
 
 Some tests compare rookery with the host's real systemd (`systemctl show`, `busctl`) and skip
-themselves where no manager is reachable or inside containers. The minimum supported Rust version is
+themselves where no manager is reachable or inside containers. The differential test
+(`crates/rookery/tests/differential.rs`) runs small cases under rookery and compares them with
+traces recorded from real systemd, next to each case in `crates/rookery/tests/differential/`;
+differences rookery is allowed to have are listed, each with its reason or issue, in
+`allowed-differences` there. To record or re-check the systemd side, run it in a throwaway
+container, never on the host:
+
+```sh
+podman build -t localhost/rookery-differential-systemd crates/rookery/tests/differential
+ROOKERY_DIFF_SYSTEMD=1 cargo test -p rookery --test differential    # compare with the recordings
+ROOKERY_DIFF_SYSTEMD=1 ROOKERY_DIFF_BLESS=1 cargo test -p rookery --test differential  # re-record
+```
+
+Inside a distrobox, set `ROOKERY_DIFF_PODMAN="distrobox-host-exec podman"`. The minimum supported Rust version is
 1.85 (`rust-version` in `Cargo.toml`; the `msrv` job checks it).
 
 CI (`.github/workflows/ci.yml`) also builds static musl binaries for x86_64 and aarch64 with

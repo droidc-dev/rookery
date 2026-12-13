@@ -1,0 +1,28 @@
+# OnSuccess= on a manual restart of an active service, and on a stop (#34). The sleep before the
+# daemon's log line keeps it after the hook's when both run at once.
+--- daemon.service
+[Unit]
+DefaultDependencies=no
+OnSuccess=hook.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'sleep 0.2; echo "%n start" >> @LOG@'
+ExecStart=/bin/sleep 300
+--- hook.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- script
+start daemon.service
+settle
+checkpoint
+restart daemon.service
+settle
+checkpoint
+stop daemon.service
+settle
+checkpoint

@@ -1,0 +1,14 @@
+checkpoint 1
+job crash.service start done
+job crash.service start failed
+order 1 crash.service run
+order 2 crash.service run
+order 3 crash.service run
+state crash.service failed failed start-limit-hit 3
+checkpoint 2
+job crash.service start done
+job crash.service start failed
+order 4 crash.service run
+order 5 crash.service run
+order 6 crash.service run
+state crash.service failed failed start-limit-hit 3

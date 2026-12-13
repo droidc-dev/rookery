@@ -1,0 +1,45 @@
+# Differences between rookery and systemd that tests/differential.rs allows, one per line:
+#
+#   <case> <checkpoint> <-|+> <trace line> # <reason: by design, or the issue that tracks it>
+#
+# `-` is a line only systemd's trace has, `+` one only rookery's has. An entry that no longer
+# matches a difference fails the test, so fixing a divergence means removing its entry.
+
+# BindsTo= on a unit a condition skipped (#38).
+bindsto-condition 1 + job bound-after.service start canceled # #38
+bindsto-condition 1 + job bound-after.service stop done # #38
+bindsto-condition 1 + order 1 bound-after.service start # #38
+bindsto-condition 1 - job bound-after.service start dependency # #38
+bindsto-condition 2 + state bound-unordered.service active running success 0 # #38
+bindsto-condition 2 - job bound-unordered.service stop done # #38
+bindsto-condition 2 - state bound-unordered.service inactive dead success 0 # #38
+
+# The start limit counts starts of a cleanly inactive unit (#37).
+onfailure-start-limit 1 + job handler.service start done # #37
+onfailure-start-limit 1 + job once.service start failed # #37
+onfailure-start-limit 1 + order 3 handler.service run # #37
+onfailure-start-limit 1 + state once.service failed failed start-limit-hit 0 # #37
+onfailure-start-limit 1 - order 3 once.service run # #37
+onfailure-start-limit 1 - state once.service inactive dead success 0 # #37
+onfailure-start-limit 2 + state once.service failed failed start-limit-hit 0 # #37
+onfailure-start-limit 2 - state once.service inactive dead success 0 # #37
+
+# A manual restart doesn't start the OnSuccess= units (#36).
+onsuccess-restart 2 + order 2 daemon.service start # #36
+onsuccess-restart 2 - job hook.service start done # #36
+onsuccess-restart 2 - order 2 hook.service run # #36
+onsuccess-restart 2 - order 3 daemon.service start # #36
+onsuccess-restart 3 + order 3 hook.service run # #36
+onsuccess-restart 3 - order 4 hook.service run # #36
+
+# A running start job whose unordered requirement fails ends done, not dependency (#39).
+requires-failed 1 + job needs-unordered.service start done # #39
+requires-failed 1 - job needs-unordered.service start dependency # #39
+
+# NRestarts survives a manual stop (#40).
+restart-on-failure 2 + state flaky.service inactive dead success 2 # #40
+restart-on-failure 2 - state flaky.service inactive dead success 0 # #40
+
+# Automatic restarts have no job, so the one the start limit refuses leaves no failed job (#41).
+start-limit 1 - job crash.service start failed # #41
+start-limit 2 - job crash.service start failed # #41

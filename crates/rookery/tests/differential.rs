@@ -1,0 +1,841 @@
+//! The differential test (#9): small cases run under rookery's runner and under real systemd in a
+//! container, compared on a normalized trace.
+//!
+//! Each case is a `tests/differential/<case>.case` file: unit files and a script, in sections that
+//! start with `--- <unit name>` and `--- script`. In the units `@LOG@` is a file the commands append
+//! to (`echo "%n start" >> @LOG@`) and `@DIR@` a scratch directory. The script's commands:
+//!
+//! - `start U`, `stop U`, `restart U`: the job, waited for as `systemctl` waits for it;
+//! - `reset-failed U`;
+//! - `settle`: until no job is queued, then 300ms more;
+//! - `sleep <ms>`;
+//! - `checkpoint`: records what happened since the last one.
+//!
+//! A checkpoint's trace is a set of lines:
+//!
+//! - `job <unit> <type> <result>`: each job of the case's units that finished (systemd's from the
+//!   journal's `JOB_RESULT=`), sorted;
+//! - `order <n> <line>`: the lines the commands appended to `@LOG@`, numbered across the case, so
+//!   the order of starts and stops and what `OnFailure=`/`OnSuccess=`/`Upholds=` ran is compared
+//!   through side effects that don't depend on timing;
+//! - `state <unit> <ActiveState> <SubState> [<Result> <NRestarts>]`: every unit of the case, the
+//!   last two for services only, sorted.
+//!
+//! The transient `ActiveState` sequence between checkpoints isn't compared yet.
+//!
+//! systemd's traces are recorded into `tests/differential/<case>.systemd` and checked in, so the
+//! comparison in `rookery_matches_systemd` needs no container. Where rookery differs on purpose, or
+//! by a known bug with an issue, the difference is listed in
+//! `tests/differential/allowed-differences`; any other difference fails, and so does an entry that
+//! no longer matches one.
+//!
+//! `systemd_matches_recording` runs the cases under real systemd and compares them with the
+//! recordings. It only runs with `ROOKERY_DIFF_SYSTEMD=1`, in a throwaway container (never on the
+//! host), from the image `tests/differential/Containerfile` builds:
+//!
+//! ```sh
+//! podman build -t localhost/rookery-differential-systemd crates/rookery/tests/differential
+//! ROOKERY_DIFF_SYSTEMD=1 cargo test -p rookery --test differential -- --nocapture
+//! ```
+//!
+//! `ROOKERY_DIFF_BLESS=1` writes the recordings instead (for a new or changed case);
+//! `ROOKERY_DIFF_PODMAN` is the podman command (`podman` by default; `distrobox-host-exec podman`
+//! inside a distrobox), `ROOKERY_DIFF_IMAGE` the image and `ROOKERY_DIFF_CASE` runs one case.
+//!
+//! Its own test binary, because it makes the process a child subreaper, which is process-wide.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use rookery::condition::Host;
+use rookery::graph::DependencyGraph;
+use rookery::job::{JobMode, JobType};
+use rookery::lifecycle::ActiveState;
+use rookery::paths::{Scope, SearchPath};
+use rookery::runner::{Runner, RunnerConfig};
+use rookery::specifier::SpecContext;
+use rookery::track::become_subreaper;
+use rookery::{Loader, UnitName};
+
+/// How long `settle` waits after the last job.
+const QUIET: Duration = Duration::from_millis(300);
+/// How long a job or `settle` may take before the case fails.
+const JOB_DEADLINE: Duration = Duration::from_secs(30);
+const DEFAULT_IMAGE: &str = "localhost/rookery-differential-systemd";
+
+fn cases_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/differential")
+}
+
+#[derive(Clone, Debug)]
+enum Cmd {
+    Job(JobType, String),
+    ResetFailed(String),
+    Settle,
+    Sleep(Duration),
+    Checkpoint,
+}
+
+#[derive(Debug)]
+struct Case {
+    name: String,
+    /// Unit name and file, in the case's order.
+    units: Vec<(String, String)>,
+    script: Vec<Cmd>,
+}
+
+impl Case {
+    fn parse(name: &str, text: &str) -> Case {
+        let mut sections: Vec<(String, String)> = Vec::new();
+        for line in text.lines() {
+            if let Some(header) = line.strip_prefix("--- ") {
+                sections.push((header.trim().to_string(), String::new()));
+            } else if let Some((_, body)) = sections.last_mut() {
+                body.push_str(line);
+                body.push('\n');
+            } else {
+                assert!(
+                    line.is_empty() || line.starts_with('#'),
+                    "{name}: text before the first section: {line}"
+                );
+            }
+        }
+        let mut units = Vec::new();
+        let mut script = None;
+        for (header, body) in sections {
+            if header == "script" {
+                script = Some(parse_script(name, &body));
+            } else {
+                UnitName::parse(&header)
+                    .unwrap_or_else(|e| panic!("{name}: bad unit name {header}: {e:?}"));
+                units.push((header, body));
+            }
+        }
+        Case {
+            name: name.to_string(),
+            units,
+            script: script.unwrap_or_else(|| panic!("{name}: no script section")),
+        }
+    }
+
+    fn unit_names(&self) -> BTreeSet<&str> {
+        self.units.iter().map(|(n, _)| n.as_str()).collect()
+    }
+}
+
+fn parse_script(case: &str, body: &str) -> Vec<Cmd> {
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let cmd = match words.as_slice() {
+            ["start", u] => Cmd::Job(JobType::Start, (*u).to_string()),
+            ["stop", u] => Cmd::Job(JobType::Stop, (*u).to_string()),
+            ["restart", u] => Cmd::Job(JobType::Restart, (*u).to_string()),
+            ["reset-failed", u] => Cmd::ResetFailed((*u).to_string()),
+            ["settle"] => Cmd::Settle,
+            ["sleep", ms] => Cmd::Sleep(Duration::from_millis(
+                ms.parse()
+                    .unwrap_or_else(|_| panic!("{case}: bad sleep: {line}")),
+            )),
+            ["checkpoint"] => Cmd::Checkpoint,
+            _ => panic!("{case}: unknown script command: {line}"),
+        };
+        out.push(cmd);
+    }
+    out
+}
+
+fn load_cases() -> Vec<Case> {
+    let only = std::env::var("ROOKERY_DIFF_CASE").ok();
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(cases_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "case"))
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|p| {
+            let name = p.file_stem().unwrap().to_string_lossy().into_owned();
+            Case::parse(&name, &std::fs::read_to_string(&p).unwrap())
+        })
+        .filter(|c| only.as_deref().is_none_or(|o| o == c.name))
+        .collect()
+}
+
+/// A case's normalized trace: each checkpoint's lines, sorted.
+type Trace = Vec<Vec<String>>;
+
+fn render(trace: &Trace) -> String {
+    let mut out = String::new();
+    for (i, lines) in trace.iter().enumerate() {
+        out.push_str(&format!("checkpoint {}\n", i + 1));
+        for line in lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn parse_trace(text: &str) -> Trace {
+    let mut trace: Trace = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("checkpoint ") {
+            trace.push(Vec::new());
+        } else if !line.is_empty() {
+            trace
+                .last_mut()
+                .expect("a trace line before the first checkpoint")
+                .push(line.to_string());
+        }
+    }
+    trace
+}
+
+/// Puts a checkpoint's lines in the trace's order: jobs, then the log, then states.
+fn normalize(mut lines: Vec<String>) -> Vec<String> {
+    let rank = |l: &str| match l.split(' ').next() {
+        Some("job") => 0,
+        Some("order") => 1,
+        _ => 2,
+    };
+    let order_index = |l: &str| -> usize {
+        l.split(' ')
+            .nth(1)
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    lines.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| order_index(a).cmp(&order_index(b)))
+            .then_with(|| a.cmp(b))
+    });
+    lines.dedup();
+    lines
+}
+
+fn order_lines(log: &[String], seen: &mut usize) -> Vec<String> {
+    let out = log[*seen..]
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("order {} {l}", *seen + i + 1))
+        .collect();
+    *seen = log.len();
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// rookery's side
+
+fn n(s: &str) -> UnitName {
+    UnitName::parse(s).unwrap()
+}
+
+/// Kills what a case's units left running, by pid, and removes its directory.
+struct Guard {
+    runner: Runner,
+    units: Vec<UnitName>,
+    dir: PathBuf,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        for unit in &self.units {
+            for pid in self.runner.tracker().pids(unit) {
+                let _ = self.runner.tracker().signal_pid(pid, 9);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn step_for(r: &mut Runner, d: Duration) {
+    let deadline = Instant::now() + d;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        r.step((deadline - now).min(Duration::from_millis(50)));
+    }
+}
+
+fn step_until(r: &mut Runner, case: &str, what: &str, done: impl Fn(&Runner) -> bool) {
+    let deadline = Instant::now() + JOB_DEADLINE;
+    while !done(r) {
+        assert!(
+            Instant::now() < deadline,
+            "{case}: timed out waiting for {what}: {:?}",
+            r.take_log()
+        );
+        r.step(Duration::from_millis(50));
+    }
+}
+
+fn state_line(r: &Runner, unit: &str) -> String {
+    let name = n(unit);
+    if let Some(s) = r.executor().service(&name) {
+        return format!(
+            "state {unit} {} {} {} {}",
+            s.active_state().as_str(),
+            s.state().as_str(),
+            s.result().as_str(),
+            s.restarts()
+        );
+    }
+    let active = r.executor().active_state(&name);
+    if unit.ends_with(".service") {
+        // Never run: as systemd shows a loaded service that hasn't started.
+        return format!("state {unit} {} dead success 0", active.as_str());
+    }
+    let sub = match active {
+        ActiveState::Active => "active",
+        ActiveState::Inactive => "dead",
+        other => other.as_str(),
+    };
+    format!("state {unit} {} {sub}", active.as_str())
+}
+
+fn run_rookery(case: &Case) -> Trace {
+    // Short enough for the notify socket's path.
+    let dir = PathBuf::from(format!(
+        "/tmp/rookery-diff-{}-{}",
+        std::process::id(),
+        case.name
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("units")).unwrap();
+    let log = dir.join("log");
+    std::fs::write(&log, "").unwrap();
+    for (name, body) in &case.units {
+        let body = body
+            .replace("@LOG@", &log.display().to_string())
+            .replace("@DIR@", &dir.display().to_string());
+        std::fs::write(dir.join("units").join(name), body).unwrap();
+    }
+
+    let loader = Loader::new(SearchPath::from_dirs([dir.join("units")]));
+    let first = n(&case.units[0].0);
+    let config = RunnerConfig {
+        scope: Scope::System,
+        manager_environment: Vec::new(),
+        process_environment: Vec::new(),
+        home: None,
+        shell: None,
+        notify_socket: Some(dir.join("notify")),
+        host: Host::default(),
+        facts: SpecContext::for_unit(first.clone(), Scope::System),
+    };
+    let runner = Runner::new(
+        DependencyGraph::load(&loader, &first, Scope::System),
+        config,
+    )
+    .unwrap();
+    let mut guard = Guard {
+        runner,
+        units: case.units.iter().map(|(u, _)| n(u)).collect(),
+        dir: dir.clone(),
+    };
+    for (unit, _) in &case.units[1..] {
+        guard
+            .runner
+            .merge(DependencyGraph::load(&loader, &n(unit), Scope::System));
+    }
+    let r = &mut guard.runner;
+    let units = case.unit_names();
+
+    let mut trace = Vec::new();
+    let mut jobs = Vec::new();
+    let mut seen = 0;
+    let collect = |r: &mut Runner, jobs: &mut Vec<String>| {
+        for (job, result) in r.take_finished() {
+            if units.contains(job.unit.to_string().as_str()) {
+                jobs.push(format!("job {} {} {result}", job.unit, job.ty));
+            }
+        }
+    };
+    for cmd in &case.script {
+        match cmd {
+            Cmd::Job(ty, unit) => match r.request(&n(unit), *ty, JobMode::Replace) {
+                Ok(queued) => {
+                    let ids: Vec<u32> = queued
+                        .iter()
+                        .filter(|j| j.unit.to_string() == *unit)
+                        .map(|j| j.id)
+                        .collect();
+                    step_until(r, &case.name, &format!("{ty} {unit}"), |r| {
+                        r.executor().jobs().iter().all(|j| !ids.contains(&j.id))
+                    });
+                }
+                Err(e) => jobs.push(format!("error {ty} {unit}: {e:?}")),
+            },
+            Cmd::ResetFailed(unit) => r.reset_failed(&n(unit)),
+            Cmd::Settle => {
+                step_until(r, &case.name, "the jobs to finish", Runner::is_idle);
+                step_for(r, QUIET);
+            }
+            Cmd::Sleep(d) => step_for(r, *d),
+            Cmd::Checkpoint => {
+                collect(r, &mut jobs);
+                let mut lines = std::mem::take(&mut jobs);
+                let logged: Vec<String> = std::fs::read_to_string(&log)
+                    .unwrap()
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+                lines.extend(order_lines(&logged, &mut seen));
+                for unit in &units {
+                    lines.push(state_line(r, unit));
+                }
+                trace.push(normalize(lines));
+            }
+        }
+        collect(r, &mut jobs);
+    }
+    trace
+}
+
+// ---------------------------------------------------------------------------------------------
+// systemd's side
+
+fn podman_command() -> Vec<String> {
+    std::env::var("ROOKERY_DIFF_PODMAN")
+        .unwrap_or_else(|_| "podman".to_string())
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+fn podman(args: &[&str]) -> Command {
+    let base = podman_command();
+    let mut c = Command::new(&base[0]);
+    c.args(&base[1..]).args(args);
+    c
+}
+
+/// Single-quotes `s` for `sh`.
+fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// The shell script that runs `case` inside the container and prints what each checkpoint saw.
+fn systemd_script(case: &Case) -> String {
+    let units: Vec<String> = case.unit_names().into_iter().map(quote).collect();
+    let units = units.join(" ");
+    let mut s = String::from(
+        r#"set -u
+systemctl is-system-running --wait >/dev/null 2>&1
+mkdir -p /run/rk
+: > /run/rk/log
+"#,
+    );
+    for (name, body) in &case.units {
+        let body = body
+            .replace("@LOG@", "/run/rk/log")
+            .replace("@DIR@", "/run/rk");
+        s.push_str(&format!(
+            "cat > /run/systemd/system/{} <<'ROOKERY_UNIT_EOF'\n{body}ROOKERY_UNIT_EOF\n",
+            quote(name)
+        ));
+    }
+    s.push_str(&format!(
+        r#"systemctl daemon-reload
+journalctl --sync
+cursor=$(journalctl -q -n1 -o cat --show-cursor | sed -n 's/^-- cursor: //p')
+lines=0
+settle() {{
+  i=0
+  while [ -n "$(systemctl list-jobs --no-legend 2>/dev/null)" ] && [ "$i" -lt 600 ]; do
+    sleep 0.05; i=$((i + 1))
+  done
+  sleep 0.3
+}}
+checkpoint() {{
+  journalctl --sync
+  journalctl -q --after-cursor="$cursor" -o export --show-cursor \
+    --output-fields=UNIT,JOB_TYPE,JOB_RESULT,JOB_ID > /run/rk/journal
+  c=$(sed -n 's/^-- cursor: //p' /run/rk/journal)
+  [ -n "$c" ] && cursor=$c
+  echo @@journal
+  grep -v '^-- cursor: ' /run/rk/journal
+  echo @@log
+  tail -n +$((lines + 1)) /run/rk/log
+  lines=$(wc -l < /run/rk/log)
+  echo @@state
+  systemctl show -p Id,ActiveState,SubState,Result,NRestarts {units}
+  echo @@end
+}}
+"#
+    ));
+    for cmd in &case.script {
+        let line = match cmd {
+            Cmd::Job(ty, unit) => format!(
+                "timeout {} systemctl {ty} {} >/dev/null 2>&1\n",
+                JOB_DEADLINE.as_secs(),
+                quote(unit)
+            ),
+            Cmd::ResetFailed(unit) => format!("systemctl reset-failed {}\n", quote(unit)),
+            Cmd::Settle => "settle\n".to_string(),
+            Cmd::Sleep(d) => format!("sleep {}.{:03}\n", d.as_secs(), d.subsec_millis()),
+            Cmd::Checkpoint => "checkpoint\n".to_string(),
+        };
+        s.push_str(&line);
+    }
+    s
+}
+
+/// `KEY=VALUE` records separated by blank lines (`journalctl -o export`, `systemctl show`).
+fn records(text: &str) -> Vec<BTreeMap<String, String>> {
+    let mut out = Vec::new();
+    let mut cur = BTreeMap::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else if let Some((k, v)) = line.split_once('=') {
+            cur.insert(k.to_string(), v.to_string());
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// One `job` line per job of `units` the journal entries finished, skipping those in `done`.
+///
+/// systemd journals a job's result more than once: a failed job twice, and a restart job once
+/// for its stop half (`JOB_TYPE=restart`, `Stopped …`) and once more for its start half, as
+/// `JOB_TYPE=start`. The job's result is the last one under its `JOB_ID`, and its type `restart`
+/// if any entry says so.
+fn job_lines(
+    units: &BTreeSet<&str>,
+    entries: &[BTreeMap<String, String>],
+    done: &mut BTreeSet<String>,
+) -> Vec<String> {
+    // By JOB_ID, in the order first seen: unit, type, last result.
+    let mut jobs: Vec<(String, String, String, Option<String>)> = Vec::new();
+    for rec in entries {
+        let (Some(unit), Some(ty)) = (rec.get("UNIT"), rec.get("JOB_TYPE")) else {
+            continue;
+        };
+        if !units.contains(unit.as_str()) {
+            continue;
+        }
+        let id = rec
+            .get("JOB_ID")
+            .or_else(|| rec.get("__CURSOR"))
+            .cloned()
+            .unwrap_or_default();
+        let i = match jobs.iter().position(|j| j.0 == id) {
+            Some(i) => i,
+            None => {
+                jobs.push((id, unit.clone(), ty.clone(), None));
+                jobs.len() - 1
+            }
+        };
+        if ty == "restart" {
+            jobs[i].2 = ty.clone();
+        }
+        if let Some(result) = rec.get("JOB_RESULT") {
+            jobs[i].3 = Some(result.clone());
+        }
+    }
+    jobs.into_iter()
+        .filter_map(|(id, unit, ty, result)| {
+            let result = result?;
+            done.insert(id).then(|| format!("job {unit} {ty} {result}"))
+        })
+        .collect()
+}
+
+fn parse_systemd_output(case: &Case, out: &str) -> Trace {
+    let units = case.unit_names();
+    let mut trace = Vec::new();
+    let mut seen_jobs = BTreeSet::new();
+    let mut log = Vec::new();
+    let mut seen = 0;
+    let mut section = "";
+    let (mut journal, mut logged, mut state) = (String::new(), Vec::new(), String::new());
+    for line in out.lines() {
+        match line {
+            "@@journal" | "@@log" | "@@state" => section = line,
+            "@@end" => {
+                let mut lines = job_lines(
+                    &units,
+                    &records(&std::mem::take(&mut journal)),
+                    &mut seen_jobs,
+                );
+                log.append(&mut logged);
+                lines.extend(order_lines(&log, &mut seen));
+                for rec in records(&std::mem::take(&mut state)) {
+                    let get = |k: &str| rec.get(k).map(String::as_str).unwrap_or_default();
+                    let mut l = format!(
+                        "state {} {} {}",
+                        get("Id"),
+                        get("ActiveState"),
+                        get("SubState")
+                    );
+                    if rec.contains_key("Result") {
+                        l.push_str(&format!(" {} {}", get("Result"), get("NRestarts")));
+                    }
+                    lines.push(l);
+                }
+                trace.push(normalize(lines));
+                section = "";
+            }
+            _ => match section {
+                "@@journal" => {
+                    journal.push_str(line);
+                    journal.push('\n');
+                }
+                "@@log" => logged.push(line.to_string()),
+                "@@state" => {
+                    state.push_str(line);
+                    state.push('\n');
+                }
+                _ => {}
+            },
+        }
+    }
+    trace
+}
+
+/// Stops and removes the container however the case ends.
+struct Container(String);
+
+impl Drop for Container {
+    fn drop(&mut self) {
+        let _ = podman(&["rm", "-f", "-t", "0", &self.0])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn run_systemd(case: &Case, image: &str) -> Result<Trace, String> {
+    let name = format!("rookery-diff-{}-{}", std::process::id(), case.name);
+    let started = podman(&["run", "-d", "--rm", "--name", &name, image])
+        .stdout(Stdio::null())
+        .status()
+        .map_err(|e| format!("podman run: {e}"))?;
+    if !started.success() {
+        return Err(format!("podman run {image} failed: {started}"));
+    }
+    let _container = Container(name.clone());
+    let mut child = podman(&["exec", "-i", &name, "sh", "-s"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("podman exec: {e}"))?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(systemd_script(case).as_bytes())
+        .map_err(|e| format!("writing the script: {e}"))?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("podman exec: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "the script failed in the container: {}",
+            out.status
+        ));
+    }
+    Ok(parse_systemd_output(
+        case,
+        &String::from_utf8_lossy(&out.stdout),
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The comparison
+
+/// A difference rookery is allowed to have from systemd: in `case`'s checkpoint `checkpoint`,
+/// `line` is only in systemd's trace (`missing`) or only in rookery's.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Allowed {
+    case: String,
+    checkpoint: usize,
+    missing: bool,
+    line: String,
+}
+
+fn load_allowed() -> Vec<Allowed> {
+    let text = std::fs::read_to_string(cases_dir().join("allowed-differences")).unwrap();
+    let mut out = Vec::new();
+    for (i, raw) in text.lines().enumerate() {
+        if raw.trim().is_empty() || raw.starts_with('#') {
+            continue;
+        }
+        let parsed = parse_allowed(raw);
+        out.push(
+            parsed.unwrap_or_else(|| panic!("allowed-differences:{}: bad entry: {raw}", i + 1)),
+        );
+    }
+    out
+}
+
+/// `<case> <checkpoint> <-|+> <line> # <reason>`; the reason can't be empty.
+fn parse_allowed(raw: &str) -> Option<Allowed> {
+    let (entry, reason) = raw.split_once(" # ")?;
+    if reason.trim().is_empty() {
+        return None;
+    }
+    let mut words = entry.splitn(4, ' ');
+    let case = words.next()?;
+    let checkpoint = words.next()?.parse().ok()?;
+    let missing = match words.next()? {
+        "-" => true,
+        "+" => false,
+        _ => return None,
+    };
+    Some(Allowed {
+        case: case.to_string(),
+        checkpoint,
+        missing,
+        line: words.next()?.trim_end().to_string(),
+    })
+}
+
+/// Every difference between the traces, as allowed-differences entries.
+fn differences(case: &str, systemd: &Trace, rookery: &Trace) -> BTreeSet<Allowed> {
+    let mut out = BTreeSet::new();
+    for i in 0..systemd.len().max(rookery.len()) {
+        let s: BTreeSet<&String> = systemd.get(i).into_iter().flatten().collect();
+        let r: BTreeSet<&String> = rookery.get(i).into_iter().flatten().collect();
+        for (lines, other, missing) in [(&s, &r, true), (&r, &s, false)] {
+            for line in lines.difference(other) {
+                out.insert(Allowed {
+                    case: case.to_string(),
+                    checkpoint: i + 1,
+                    missing,
+                    line: (*line).clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn entry(a: &Allowed) -> String {
+    format!(
+        "{} {} {} {}",
+        a.case,
+        a.checkpoint,
+        if a.missing { "-" } else { "+" },
+        a.line
+    )
+}
+
+#[test]
+fn rookery_matches_systemd() {
+    become_subreaper().unwrap();
+    let cases = load_cases();
+    let allowed = load_allowed();
+    let names: BTreeSet<&str> = cases.iter().map(|c| c.name.as_str()).collect();
+    let mut problems = Vec::new();
+    for a in &allowed {
+        if std::env::var("ROOKERY_DIFF_CASE").is_err() && !names.contains(a.case.as_str()) {
+            problems.push(format!("allowed-differences names no case: {}", entry(a)));
+        }
+    }
+    for case in &cases {
+        let path = cases_dir().join(format!("{}.systemd", case.name));
+        let Ok(recorded) = std::fs::read_to_string(&path) else {
+            problems.push(format!(
+                "{}: no recording of systemd ({}); record one with ROOKERY_DIFF_SYSTEMD=1 ROOKERY_DIFF_BLESS=1",
+                case.name,
+                path.display()
+            ));
+            continue;
+        };
+        let systemd = parse_trace(&recorded);
+        let rookery = run_rookery(case);
+        let found = differences(&case.name, &systemd, &rookery);
+        let allowed_here: BTreeSet<Allowed> = allowed
+            .iter()
+            .filter(|a| a.case == case.name)
+            .cloned()
+            .collect();
+        let unexpected: Vec<&Allowed> = found.difference(&allowed_here).collect();
+        let stale: Vec<&Allowed> = allowed_here.difference(&found).collect();
+        if !unexpected.is_empty() {
+            problems.push(format!(
+                "{}: rookery differs from systemd (- only systemd, + only rookery):\n  {}\nrookery's trace:\n{}",
+                case.name,
+                unexpected
+                    .iter()
+                    .map(|a| entry(a))
+                    .collect::<Vec<_>>()
+                    .join("\n  "),
+                render(&rookery)
+            ));
+        }
+        for a in stale {
+            problems.push(format!(
+                "{}: allowed difference no longer found, remove it: {}",
+                case.name,
+                entry(a)
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "\n{}", problems.join("\n\n"));
+}
+
+#[test]
+fn systemd_matches_recording() {
+    if std::env::var("ROOKERY_DIFF_SYSTEMD").as_deref() != Ok("1") {
+        eprintln!(
+            "skipped: set ROOKERY_DIFF_SYSTEMD=1 to run the cases under real systemd in a container \
+             (see tests/differential.rs)"
+        );
+        return;
+    }
+    let image = std::env::var("ROOKERY_DIFF_IMAGE").unwrap_or_else(|_| DEFAULT_IMAGE.to_string());
+    let exists = podman(&["image", "exists", &image]).status();
+    assert!(
+        matches!(exists, Ok(s) if s.success()),
+        "ROOKERY_DIFF_SYSTEMD=1 but {:?} can't find the image {image} ({exists:?}); build it with \
+         `podman build -t {image} crates/rookery/tests/differential`",
+        podman_command()
+    );
+    let bless = std::env::var("ROOKERY_DIFF_BLESS").as_deref() == Ok("1");
+    let mut problems = Vec::new();
+    for case in load_cases() {
+        let trace = match run_systemd(&case, &image) {
+            Ok(t) => t,
+            Err(e) => {
+                problems.push(format!("{}: {e}", case.name));
+                continue;
+            }
+        };
+        let path = cases_dir().join(format!("{}.systemd", case.name));
+        if bless {
+            std::fs::write(&path, render(&trace)).unwrap();
+            eprintln!("recorded {}", path.display());
+            continue;
+        }
+        let recorded = std::fs::read_to_string(&path).map(|t| parse_trace(&t));
+        if recorded.as_ref().ok() != Some(&trace) {
+            problems.push(format!(
+                "{}: systemd's trace differs from the recording {}:\n{}",
+                case.name,
+                path.display(),
+                render(&trace)
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "\n{}", problems.join("\n\n"));
+}

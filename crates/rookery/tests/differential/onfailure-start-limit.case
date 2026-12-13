@@ -1,0 +1,45 @@
+# Starts refused by StartLimitBurst= and OnFailure= (#34). once.service succeeds and goes inactive
+# each time: systemd 262 runs it every time, past the burst. keep.service stays active and is
+# restarted: the restart that goes over the burst stops it and then refuses the start, so the unit
+# goes from inactive to failed (start-limit-hit), which starts its OnFailure= unit.
+--- once.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=2
+OnFailure=handler.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- keep.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=2
+OnFailure=handler.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- handler.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- script
+start once.service
+settle
+start once.service
+settle
+start once.service
+settle
+checkpoint
+start keep.service
+restart keep.service
+restart keep.service
+settle
+checkpoint
