@@ -17,10 +17,12 @@ ExecStop=/bin/sh -c 'echo "%n stop" >> @LOG@'
 ExecStopPost=/bin/sh -c 'echo "%n stop-post $$SERVICE_RESULT $$EXIT_CODE $$EXIT_STATUS" >> @LOG@'
 --- script
 start dog.service
+sleep 300
 checkpoint
 sleep 2500
 checkpoint
 start dog.service
+sleep 300
 stop dog.service
 settle
 checkpoint
