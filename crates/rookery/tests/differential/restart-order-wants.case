@@ -1,0 +1,29 @@
+# A restart of b.service with r.service ordered after it and naming it in Wants= (#2).
+--- b.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- r.service
+[Unit]
+DefaultDependencies=no
+Wants=b.service
+After=b.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- script
+start b.service
+start r.service
+settle
+checkpoint
+restart b.service
+settle
+checkpoint

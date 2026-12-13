@@ -1,0 +1,35 @@
+checkpoint 1
+job b1.service start done
+job b2.service start done
+job r1.service start done
+job r2.service start done
+order 1 b1.service start
+order 2 r1.service start
+order 3 r2.service start
+order 4 b2.service start
+state b1.service active exited success 0
+state b2.service active exited success 0
+state r1.service active exited success 0
+state r2.service active exited success 0
+checkpoint 2
+job b1.service restart done
+job r1.service restart done
+order 5 r1.service stop
+order 6 b1.service stop
+order 7 b1.service start
+order 8 r1.service start
+state b1.service active exited success 0
+state b2.service active exited success 0
+state r1.service active exited success 0
+state r2.service active exited success 0
+checkpoint 3
+job b2.service restart done
+job r2.service restart done
+order 9 b2.service stop
+order 10 r2.service stop
+order 11 r2.service start
+order 12 b2.service start
+state b1.service active exited success 0
+state b2.service active exited success 0
+state r1.service active exited success 0
+state r2.service active exited success 0

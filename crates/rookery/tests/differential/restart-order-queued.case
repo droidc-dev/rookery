@@ -1,0 +1,53 @@
+# A restart of b.service while a start of r.service, which requires it and is ordered after
+# it, waits for slow.service (#2); then a restart of b.service while its own start, which
+# r.service's waits for, runs: systemd turns that start into the restart and runs it again,
+# stopping the start under way (b.service's start sleeps so that it is still running).
+--- b.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.5; echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- slow.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 1; echo "%n start" >> @LOG@'
+--- r.service
+[Unit]
+DefaultDependencies=no
+Requires=b.service
+After=b.service
+Wants=slow.service
+After=slow.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- script
+start b.service
+settle
+checkpoint
+no-block start r.service
+sleep 300
+restart b.service
+settle
+checkpoint
+stop r.service
+stop b.service
+stop slow.service
+settle
+checkpoint
+no-block start r.service
+sleep 100
+restart b.service
+settle
+checkpoint

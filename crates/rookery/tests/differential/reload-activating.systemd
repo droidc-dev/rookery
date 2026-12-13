@@ -1,0 +1,16 @@
+checkpoint 1
+job x.service start done
+state u.service inactive dead success 0
+state x.service active running success 0
+checkpoint 2
+job u.service start done
+order 1 u.service start
+state u.service active running success 0
+state x.service active running success 0
+checkpoint 3
+job u.service reload done
+job x.service reload done
+order 2 x.service reload
+order 3 u.service reload
+state u.service active running success 0
+state x.service active running success 0

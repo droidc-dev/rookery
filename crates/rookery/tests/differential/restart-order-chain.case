@@ -1,0 +1,43 @@
+# A restart down a chain (#2): c.service requires b.service, which requires a.service, each
+# ordered after the next; restarting a.service stops c, b, a and starts a, b, c.
+--- a.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- b.service
+[Unit]
+DefaultDependencies=no
+Requires=a.service
+After=a.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- c.service
+[Unit]
+DefaultDependencies=no
+Requires=b.service
+After=b.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- script
+start c.service
+settle
+checkpoint
+restart a.service
+settle
+checkpoint
+restart b.service
+settle
+checkpoint

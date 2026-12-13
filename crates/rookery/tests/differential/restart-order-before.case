@@ -1,0 +1,53 @@
+# Restarts with the ordering declared by Before= (#2): b1.service is ordered before
+# r1.service, which requires it; r2.service requires b2.service but is ordered before it.
+--- b1.service
+[Unit]
+DefaultDependencies=no
+Before=r1.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- r1.service
+[Unit]
+DefaultDependencies=no
+Requires=b1.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- b2.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- r2.service
+[Unit]
+DefaultDependencies=no
+Requires=b2.service
+Before=b2.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- script
+start r1.service
+start r2.service
+settle
+checkpoint
+restart b1.service
+settle
+checkpoint
+restart b2.service
+settle
+checkpoint

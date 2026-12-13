@@ -1,0 +1,34 @@
+# reload-or-restart of a unit that can reload while it is still activating (#2): systemd collapses
+# it to a start, which joins the start under way and propagates no reload to x.service
+# (PropagatesReloadTo=); once u.service is active it reloads, and x.service with it (u.service's
+# reload sleeps, so x.service's logs first).
+--- u.service
+[Unit]
+DefaultDependencies=no
+PropagatesReloadTo=x.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'sleep 1; echo "%n start" >> @LOG@'
+ExecStart=/bin/sleep 300
+ExecReload=/bin/sh -c 'sleep 0.2; echo "%n reload" >> @LOG@'
+--- x.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=simple
+ExecStart=/bin/sleep 300
+ExecReload=/bin/sh -c 'echo "%n reload" >> @LOG@'
+--- script
+start x.service
+settle
+checkpoint
+no-block start u.service
+sleep 300
+reload-or-restart u.service
+settle
+checkpoint
+reload-or-restart u.service
+settle
+checkpoint
