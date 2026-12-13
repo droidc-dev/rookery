@@ -13,13 +13,23 @@ fn n(s: &str) -> UnitName {
     UnitName::parse(s).unwrap()
 }
 
+/// `$PATH` for the test commands: systemd's default, except on Android, where the tools (`sleep`)
+/// are in `/system/bin`.
+fn test_path() -> &'static str {
+    if cfg!(target_os = "android") {
+        "/system/bin:/system/xbin"
+    } else {
+        exec::DEFAULT_PATH
+    }
+}
+
 /// `sh -c script` with `INVOCATION_ID=id`.
 fn sh(script: &str, id: &str) -> ExecPlan {
     ExecPlan {
         program: "/bin/sh".into(),
         argv: vec!["sh".into(), "-c".into(), script.into()],
         environment: vec![
-            ("PATH".into(), exec::DEFAULT_PATH.into()),
+            ("PATH".into(), test_path().into()),
             ("INVOCATION_ID".into(), id.into()),
         ],
         working_directory: PathBuf::from("/"),

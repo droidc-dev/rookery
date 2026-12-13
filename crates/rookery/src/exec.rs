@@ -48,7 +48,9 @@ use crate::service::{
 };
 
 /// `$PATH` for services when the manager's environment block has none: the merged-`/usr` default
-/// `systemd.exec(5)` documents.
+/// `systemd.exec(5)` documents. A platform whose tools live elsewhere (Android: `/system/bin`)
+/// gives the manager a `PATH` in [`ExecContext::manager_environment`] (`DefaultEnvironment=`),
+/// which replaces this; the engine hard-codes no other path.
 pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin";
 
 /// Where a bare command name is looked up (`systemd.service(5)`, "Command lines": a fixed search
@@ -956,7 +958,12 @@ mod tests {
             t.path().display(),
             out.display()
         ));
-        let p = plan(&c, &c.exec_start[0], &ctx()).unwrap();
+        let mut cx = ctx();
+        if cfg!(target_os = "android") {
+            // `cut` and `grep` are in /system/bin, which systemd's default $PATH lacks.
+            cx.manager_environment = pairs(&[("PATH", "/system/bin:/system/xbin")]);
+        }
+        let p = plan(&c, &c.exec_start[0], &cx).unwrap();
         let pid = spawn(&p).unwrap();
         assert_eq!(wait(pid).exit_status(), Some(0));
         let text = std::fs::read_to_string(&out).unwrap();
