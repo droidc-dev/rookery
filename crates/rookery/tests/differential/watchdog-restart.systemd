@@ -1,0 +1,13 @@
+checkpoint 1
+job no.service start done
+job on-abnormal.service start done
+job on-abort.service start done
+job on-failure.service start done
+job on-success.service start done
+job on-watchdog.service start done
+state no.service failed failed watchdog 0
+state on-abnormal.service inactive dead success 0
+state on-abort.service failed failed watchdog 0
+state on-failure.service inactive dead success 0
+state on-success.service failed failed watchdog 0
+state on-watchdog.service inactive dead success 0

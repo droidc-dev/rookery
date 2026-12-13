@@ -1,0 +1,91 @@
+# Which Restart= settings restart a service the watchdog ended (systemd.service(5), "Exit causes
+# and the effect of the Restart= settings"). The first run hangs, and the second exits cleanly,
+# so what restarts ends inactive and what doesn't ends failed. (Restart=always would start the
+# clean exit again.)
+--- on-watchdog.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Restart=on-watchdog
+RestartSec=100ms
+WatchdogSec=500ms
+TimeoutAbortSec=300ms
+TimeoutStopSec=5s
+ExecStart=/bin/sh -c 'trap "" ABRT; [ -e @DIR@/%n.ran ] && exit 0; touch @DIR@/%n.ran; exec sleep 300'
+--- on-abnormal.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Restart=on-abnormal
+RestartSec=100ms
+WatchdogSec=500ms
+TimeoutAbortSec=300ms
+TimeoutStopSec=5s
+ExecStart=/bin/sh -c 'trap "" ABRT; [ -e @DIR@/%n.ran ] && exit 0; touch @DIR@/%n.ran; exec sleep 300'
+--- on-failure.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=100ms
+WatchdogSec=500ms
+TimeoutAbortSec=300ms
+TimeoutStopSec=5s
+ExecStart=/bin/sh -c 'trap "" ABRT; [ -e @DIR@/%n.ran ] && exit 0; touch @DIR@/%n.ran; exec sleep 300'
+--- no.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Restart=no
+RestartSec=100ms
+WatchdogSec=500ms
+TimeoutAbortSec=300ms
+TimeoutStopSec=5s
+ExecStart=/bin/sh -c 'trap "" ABRT; [ -e @DIR@/%n.ran ] && exit 0; touch @DIR@/%n.ran; exec sleep 300'
+--- on-success.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Restart=on-success
+RestartSec=100ms
+WatchdogSec=500ms
+TimeoutAbortSec=300ms
+TimeoutStopSec=5s
+ExecStart=/bin/sh -c 'trap "" ABRT; [ -e @DIR@/%n.ran ] && exit 0; touch @DIR@/%n.ran; exec sleep 300'
+--- on-abort.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Restart=on-abort
+RestartSec=100ms
+WatchdogSec=500ms
+TimeoutAbortSec=300ms
+TimeoutStopSec=5s
+ExecStart=/bin/sh -c 'trap "" ABRT; [ -e @DIR@/%n.ran ] && exit 0; touch @DIR@/%n.ran; exec sleep 300'
+--- script
+start on-watchdog.service
+start on-abnormal.service
+start on-failure.service
+start no.service
+start on-success.service
+start on-abort.service
+sleep 3500
+checkpoint

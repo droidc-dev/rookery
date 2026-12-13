@@ -5,7 +5,7 @@
 //! start with `--- <unit name>` and `--- script`. In the units `@LOG@` is a file the commands append
 //! to (`echo "%n start" >> @LOG@`) and `@DIR@` a scratch directory. The script's commands:
 //!
-//! - `start U`, `stop U`, `restart U`: the job, waited for as `systemctl` waits for it;
+//! - `start U`, `stop U`, `restart U`, `reload U`: the job, waited for as `systemctl` waits for it;
 //! - `reset-failed U`;
 //! - `settle`: until no job is queued, then 300ms more;
 //! - `sleep <ms>`;
@@ -143,6 +143,7 @@ fn parse_script(case: &str, body: &str) -> Vec<Cmd> {
             ["start", u] => Cmd::Job(JobType::Start, (*u).to_string()),
             ["stop", u] => Cmd::Job(JobType::Stop, (*u).to_string()),
             ["restart", u] => Cmd::Job(JobType::Restart, (*u).to_string()),
+            ["reload", u] => Cmd::Job(JobType::Reload, (*u).to_string()),
             ["reset-failed", u] => Cmd::ResetFailed((*u).to_string()),
             ["settle"] => Cmd::Settle,
             ["sleep", ms] => Cmd::Sleep(Duration::from_millis(

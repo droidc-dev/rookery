@@ -14,7 +14,9 @@
 //!    `$PATH` set to [`DEFAULT_PATH`] if the block has none;
 //! 2. what the manager sets itself: `$INVOCATION_ID`, `$MANAGERPID` (user manager only),
 //!    `$NOTIFY_SOCKET` (unless `NotifyAccess=none`), `$LISTEN_PID`, `$LISTEN_FDS` and
-//!    `$LISTEN_FDNAMES` (with descriptors to pass on, [`spawn_with_fds`]), `$MAINPID` (control processes, once known), and
+//!    `$LISTEN_FDNAMES` (with descriptors to pass on, [`spawn_with_fds`]), `$WATCHDOG_PID` and
+//!    `$WATCHDOG_USEC` (`ExecStart=` of a service with a watchdog, [`ExecContext::watchdog_usec`]),
+//!    `$MAINPID` (control processes, once known), and
 //!    `$SERVICE_RESULT`, `$EXIT_CODE`, `$EXIT_STATUS` for `ExecStop=` and `ExecStopPost=`;
 //! 3. `PassEnvironment=`, from the manager's own process environment;
 //! 4. `Environment=`;
@@ -49,6 +51,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio as StdStdio};
+use std::time::Duration;
 
 use crate::lifecycle::ServiceResult;
 use crate::paths::Scope;
@@ -93,6 +96,9 @@ pub struct ExecContext {
     /// The names of the descriptors passed on from fd 3 (`$LISTEN_FDNAMES`; their number is
     /// `$LISTEN_FDS`). The descriptors themselves go to [`spawn_with_fds`], in the same order.
     pub listen_fds: Vec<String>,
+    /// The watchdog interval, for the command that is the service's `ExecStart=` and only it
+    /// (`$WATCHDOG_USEC`, and `$WATCHDOG_PID`, which [`spawn_with_fds`] sets in the child).
+    pub watchdog_usec: Option<Duration>,
     /// The user's home, for `WorkingDirectory=~` and the user manager's default directory.
     pub home: Option<PathBuf>,
     /// The user's shell, for the `|` prefix. `/bin/sh` if `None`.
@@ -283,6 +289,10 @@ fn environment(
         // `$LISTEN_PID` is the process's own pid, which [`spawn_with_fds`] sets in the child.
         set(&mut env, "LISTEN_FDS", ctx.listen_fds.len().to_string());
         set(&mut env, "LISTEN_FDNAMES", ctx.listen_fds.join(":"));
+    }
+    if let Some(interval) = ctx.watchdog_usec {
+        // `$WATCHDOG_PID` is the process's own pid, which [`spawn_with_fds`] sets in the child.
+        set(&mut env, "WATCHDOG_USEC", interval.as_micros().to_string());
     }
     if let Some(pid) = ctx.main_pid {
         set(&mut env, "MAINPID", pid.to_string());
@@ -616,10 +626,16 @@ pub fn spawn(plan: &ExecPlan) -> io::Result<u32> {
     spawn_with_fds(plan, &[])
 }
 
-/// Room for `LISTEN_PID=`, the largest pid (ten digits) and the terminating NUL.
-const LISTEN_PID_LEN: usize = 32;
+/// Room for `WATCHDOG_PID=`, the largest pid (ten digits) and the terminating NUL.
+const PID_VAR_LEN: usize = 32;
 
-/// What the child needs to pass descriptors on, all allocated before the fork.
+/// The variables that hold the child's own pid, which only the child knows.
+const LISTEN_PID: &str = "LISTEN_PID";
+const WATCHDOG_PID: &str = "WATCHDOG_PID";
+
+/// What the child needs to pass descriptors on and to set the variables that hold its pid
+/// (`$LISTEN_PID` with descriptors, `$WATCHDOG_PID` with `$WATCHDOG_USEC`), all allocated before
+/// the fork.
 struct Inherit {
     /// The sources, as raw numbers; the child moves each to fd 3 + its index.
     fds: Vec<i32>,
@@ -628,12 +644,13 @@ struct Inherit {
     /// Owns the strings `envp` points to.
     #[allow(dead_code)]
     env: Vec<CString>,
-    /// The environment block: `env`'s strings, then `$LISTEN_PID`'s buffer, then null.
+    /// The environment block: `env`'s strings, then the pid variables' buffers, then null.
     envp: Vec<*const c_char>,
-    listen_pid: Vec<u8>,
+    /// `NAME=` and room for the pid, one buffer for each variable that holds it.
+    pid_vars: Vec<Vec<u8>>,
 }
 
-// SAFETY: the pointers in `envp` point into `env` and `listen_pid`, which move together with it.
+// SAFETY: the pointers in `envp` point into `env` and `pid_vars`, which move together with it.
 unsafe impl Send for Inherit {}
 // SAFETY: as above; nothing shares an `Inherit` between threads, the closure only needs the bound.
 unsafe impl Sync for Inherit {}
@@ -664,27 +681,43 @@ fn reserve(range: std::ops::Range<i32>) -> io::Result<Vec<OwnedFd>> {
 
 impl Inherit {
     fn new(plan: &ExecPlan, fds: &[BorrowedFd<'_>]) -> io::Result<Inherit> {
+        let mut names = Vec::new();
+        if !fds.is_empty() {
+            names.push(LISTEN_PID);
+        }
+        if plan.environment.iter().any(|(k, _)| k == "WATCHDOG_USEC") {
+            names.push(WATCHDOG_PID);
+        }
         let mut env = Vec::new();
-        for (k, v) in plan.environment.iter().filter(|(k, _)| k != "LISTEN_PID") {
+        for (k, v) in plan
+            .environment
+            .iter()
+            .filter(|(k, _)| !names.contains(&k.as_str()))
+        {
             env.push(CString::new(format!("{k}={v}")).map_err(io::Error::other)?);
         }
-        let mut listen_pid = vec![0u8; LISTEN_PID_LEN];
-        listen_pid[.."LISTEN_PID=".len()].copy_from_slice(b"LISTEN_PID=");
+        let mut pid_vars = Vec::new();
+        for name in names {
+            let mut var = vec![0u8; PID_VAR_LEN];
+            var[..name.len()].copy_from_slice(name.as_bytes());
+            var[name.len()] = b'=';
+            pid_vars.push(var);
+        }
         let mut envp: Vec<*const c_char> = env.iter().map(|e| e.as_ptr()).collect();
-        envp.push(listen_pid.as_ptr().cast());
+        envp.extend(pid_vars.iter().map(|v| v.as_ptr().cast::<c_char>()));
         envp.push(std::ptr::null());
         Ok(Inherit {
             fds: fds.iter().map(AsRawFd::as_raw_fd).collect(),
             scratch: vec![-1; fds.len()],
             env,
             envp,
-            listen_pid,
+            pid_vars,
         })
     }
 
     /// Runs in the child, between fork and exec: only async-signal-safe calls, no allocation.
     fn apply(&mut self) -> io::Result<()> {
-        // `$LISTEN_PID` is this process's pid, which only the child knows. `std` sets the
+        // `$LISTEN_PID` and `$WATCHDOG_PID` are this process's pid, which only the child knows. `std` sets the
         // environment of a `Command` after these closures have run, so a `Command` whose
         // environment was never touched is used and `environ` is set here: `execvp` takes it.
         let mut pid = rustix::process::getpid()
@@ -701,14 +734,13 @@ impl Inherit {
                 break;
             }
         }
-        let start = "LISTEN_PID=".len();
-        for (slot, digit) in self.listen_pid[start..]
-            .iter_mut()
-            .zip(digits[..n].iter().rev())
-        {
-            *slot = *digit;
+        for var in &mut self.pid_vars {
+            let start = var.iter().position(|b| *b == b'=').map_or(0, |i| i + 1);
+            for (slot, digit) in var[start..].iter_mut().zip(digits[..n].iter().rev()) {
+                *slot = *digit;
+            }
+            var[start + n] = 0;
         }
-        self.listen_pid[start + n] = 0;
         // First out of the way of the targets (the sources may sit on them), closing on exec, then
         // into place: `dup2` onto the target clears close-on-exec, which a descriptor sent over a
         // socket has set (and `dup2` onto itself would keep).
@@ -741,7 +773,9 @@ impl Inherit {
 
 /// Like [`spawn`], passing `fds` on as fd 3, 4, ... and `$LISTEN_PID`, which with `$LISTEN_FDS`
 /// and `$LISTEN_FDNAMES` (set by [`plan`] from [`ExecContext::listen_fds`]) is what
-/// `sd_listen_fds(3)` reads. `fds` are as many descriptors as there are names.
+/// `sd_listen_fds(3)` reads. `fds` are as many descriptors as there are names. A plan with
+/// `$WATCHDOG_USEC` ([`ExecContext::watchdog_usec`]) gets `$WATCHDOG_PID` too, the child's own pid
+/// (`sd_watchdog_enabled(3)`).
 ///
 /// # Errors
 ///
@@ -763,7 +797,8 @@ pub fn spawn_with_fds(plan: &ExecPlan, fds: &[BorrowedFd<'_>]) -> io::Result<u32
     // of them (the child would then write the error into a service's descriptor).
     let mut reserved = Vec::new();
     let mut inherit = None;
-    if fds.is_empty() {
+    let watchdog = plan.environment.iter().any(|(k, _)| k == "WATCHDOG_USEC");
+    if fds.is_empty() && !watchdog {
         cmd.env_clear()
             .envs(plan.environment.iter().map(|(k, v)| (k, v)));
     } else {
@@ -822,6 +857,7 @@ mod tests {
             invocation_id: "0123456789abcdef0123456789abcdef".into(),
             notify_socket: Some("/run/systemd/notify".into()),
             listen_fds: Vec::new(),
+            watchdog_usec: None,
             main_pid: None,
             stop: None,
             home: None,
@@ -1216,6 +1252,59 @@ mod tests {
         assert!(env.contains(&("LISTEN_FDNAMES".into(), "stored:db".into())));
         // `$LISTEN_PID` is the child's own.
         assert!(!env.iter().any(|(k, _)| k == "LISTEN_PID"));
+    }
+
+    #[test]
+    fn a_watchdog_is_named_in_the_environment_and_its_pid_is_left_to_the_child() {
+        let mut c = ctx();
+        let env = env_of("ExecStart=/bin/true\n", &c);
+        assert!(!env.iter().any(|(k, _)| k.starts_with("WATCHDOG_")));
+        c.watchdog_usec = Some(Duration::from_millis(2500));
+        let env = env_of("ExecStart=/bin/true\n", &c);
+        assert!(env.contains(&("WATCHDOG_USEC".into(), "2500000".into())));
+        assert!(!env.iter().any(|(k, _)| k == "WATCHDOG_PID"));
+    }
+
+    #[test]
+    fn a_watchdog_pid_is_the_childs_own_with_or_without_descriptors() {
+        let t = TempDir::new();
+        let a = open_file(&t, "a", "alpha");
+        for with_fds in [false, true] {
+            let out = t.path().join(format!("out-{with_fds}"));
+            let mut cx = ctx();
+            cx.watchdog_usec = Some(Duration::from_secs(3));
+            if with_fds {
+                cx.listen_fds = vec!["first".into()];
+            }
+            if cfg!(target_os = "android") {
+                cx.manager_environment = pairs(&[("PATH", "/system/bin:/system/xbin")]);
+            }
+            let c = config(&format!(
+                "StandardOutput=file:{}\nEnvironment=KEPT=yes WATCHDOG_PID=1\nExecStart=/bin/sh -c 'echo \"$WATCHDOG_PID $$$$ $WATCHDOG_USEC ${{LISTEN_PID-unset}} $LISTEN_FDS $KEPT\"'\n",
+                out.display()
+            ));
+            let p = plan(&c, &c.exec_start[0], &cx).unwrap();
+            let fds = if with_fds {
+                vec![a.as_fd()]
+            } else {
+                Vec::new()
+            };
+            let pid = spawn_with_fds(&p, &fds).unwrap();
+            assert_eq!(wait(pid).exit_status(), Some(0));
+            let text = std::fs::read_to_string(&out).unwrap();
+            let words: Vec<&str> = text.split_whitespace().collect();
+            // Its own pid, whatever `Environment=` said; `$LISTEN_PID` only if it has descriptors.
+            assert_eq!(words[0], pid.to_string(), "{text}");
+            assert_eq!(words[0], words[1], "{text}");
+            assert_eq!(words[2], "3000000");
+            if with_fds {
+                assert_eq!(words[3], pid.to_string(), "{text}");
+                assert_eq!(words[4], "1");
+            } else {
+                assert_eq!(words[3], "unset", "{text}");
+            }
+            assert_eq!(*words.last().unwrap(), "yes");
+        }
     }
 
     /// A file holding `text`, open for reading and writing.

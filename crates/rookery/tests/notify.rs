@@ -302,7 +302,7 @@ impl Rig {
     }
 }
 
-use ActiveState::{Activating, Active, Inactive, Reloading};
+use ActiveState::{Activating, Active, Deactivating, Failed, Inactive, Reloading};
 
 #[test]
 fn a_notify_service_goes_activating_active_reloading_active_and_records_its_status() {
@@ -831,4 +831,220 @@ fn a_descriptor_that_hung_up_is_not_passed_on_by_a_restart() {
     rig.request(JobType::Restart);
     rig.until("the restart", |r| !r.finished.is_empty());
     assert_eq!(rig.read("fds"), "unset");
+}
+
+// ---- The watchdog (`WatchdogSec=`, `WATCHDOG=`). The services are killed with `SIGTERM` (this
+// test binary would dump core on the default `SIGABRT`); the default signal is the lifecycle's to
+// test.
+
+fn watchdog_result(rig: &Rig) -> &'static str {
+    rig.service().result().as_str()
+}
+
+#[test]
+fn a_service_that_pings_in_time_stays_up_and_one_that_stops_pinging_fails_with_watchdog() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Eight pings 250ms apart under a one second watchdog: well past it, and still up.
+    let pings = "send:WATCHDOG=1;sleep:250;".repeat(8);
+    let script = format!("send:READY=1;{pings}touch:pinged;wait:go-exit;exit:0");
+    let mut rig = Rig::new(
+        "watchdog-pings",
+        "svc.service",
+        &format!(
+            "Type=notify\nWatchdogSec=1s\nWatchdogSignal=SIGTERM\nExecStart={}\n",
+            helper(&script)
+        ),
+    );
+    rig.request(JobType::Start);
+    rig.until("the pings", |r| r.marker("pinged"));
+    assert_eq!(rig.state(), Active);
+    assert_eq!(watchdog_result(&rig), "success");
+    assert_eq!(rig.finished, [(JobType::Start, JobResult::Done)]);
+
+    // The same service, now silent: it is stopped for the watchdog a second after its last ping.
+    std::fs::remove_file(rig.dir.join("pinged")).unwrap();
+    rig.gate("go-exit");
+    rig.until("the exit", |r| r.state() == Inactive);
+    let mut rig = Rig::new(
+        "watchdog-silent",
+        "svc.service",
+        &format!(
+            "Type=notify\nWatchdogSec=400ms\nWatchdogSignal=SIGTERM\nExecStart={}\n",
+            helper("send:READY=1;sleep:100;send:WATCHDOG=1;wait:never")
+        ),
+    );
+    rig.request(JobType::Start);
+    rig.until("the start", |r| r.state() == Active);
+    let began = Instant::now();
+    rig.until("the watchdog", |r| r.state() == Failed);
+    assert!(
+        began.elapsed() >= Duration::from_millis(250),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(watchdog_result(&rig), "watchdog");
+    assert_eq!(rig.service().main_pid(), None);
+    assert!(rig.runner.tracker().pids(&rig.unit).is_empty());
+    assert_eq!(
+        rig.seen,
+        [Inactive, Activating, Active, Deactivating, Failed]
+    );
+}
+
+#[test]
+fn a_notify_service_has_no_watchdog_until_it_is_ready() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rig = Rig::new(
+        "watchdog-ready",
+        "svc.service",
+        &format!(
+            "Type=notify\nWatchdogSec=300ms\nWatchdogSignal=SIGTERM\nTimeoutStartSec=20s\nExecStart={}\n",
+            helper("wait:go-ready;send:READY=1;wait:never")
+        ),
+    );
+    rig.request(JobType::Start);
+    // Four times the watchdog and still starting.
+    rig.settle(Duration::from_millis(1200));
+    assert_eq!(rig.state(), Activating);
+    assert!(rig.finished.is_empty());
+    rig.gate("go-ready");
+    rig.until("READY=1", |r| r.state() == Active);
+    assert_eq!(rig.finished, [(JobType::Start, JobResult::Done)]);
+    // The watchdog started with READY=1.
+    rig.until("the watchdog", |r| r.state() == Failed);
+    assert_eq!(watchdog_result(&rig), "watchdog");
+}
+
+#[test]
+fn watchdog_trigger_stops_a_service_that_has_no_watchdog() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rig = Rig::new(
+        "watchdog-trigger",
+        "svc.service",
+        &format!(
+            "Type=notify\nWatchdogSignal=SIGTERM\nExecStop={}\nExecStart={}\n",
+            helper("touch:exec-stop-ran"),
+            helper("send:READY=1;wait:go-trigger;send:WATCHDOG=trigger;wait:never")
+        ),
+    );
+    rig.request(JobType::Start);
+    rig.until("the start", |r| r.state() == Active);
+    rig.gate("go-trigger");
+    rig.until("the trigger", |r| r.state() == Failed);
+    assert_eq!(watchdog_result(&rig), "watchdog");
+    // The service is killed, not stopped by the book.
+    assert!(!rig.marker("exec-stop-ran"));
+}
+
+#[test]
+fn a_new_watchdog_usec_sets_the_interval_for_the_rest_of_the_run() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // A day's watchdog, cut to a fifth of a second by the service itself, which then goes quiet.
+    let mut rig = Rig::new(
+        "watchdog-usec",
+        "svc.service",
+        &format!(
+            "Type=notify\nWatchdogSec=1d\nWatchdogSignal=SIGTERM\nExecStart={}\n",
+            helper("send:READY=1|WATCHDOG_USEC=200000;wait:never")
+        ),
+    );
+    rig.request(JobType::Start);
+    rig.until("the watchdog", |r| r.state() == Failed);
+    assert_eq!(watchdog_result(&rig), "watchdog");
+    // And the other way: no watchdog is a watchdog that was asked for, and turned off again.
+    let mut rig = Rig::new(
+        "watchdog-off",
+        "svc.service",
+        &format!(
+            "Type=notify\nWatchdogSec=300ms\nWatchdogSignal=SIGTERM\nExecStart={}\n",
+            helper("send:READY=1|WATCHDOG_USEC=0;touch:off;wait:go-exit;exit:0")
+        ),
+    );
+    rig.request(JobType::Start);
+    rig.until("the message", |r| r.marker("off"));
+    rig.settle(Duration::from_millis(900));
+    assert_eq!(rig.state(), Active);
+    rig.gate("go-exit");
+    rig.until("the exit", |r| r.state() == Inactive);
+    assert_eq!(watchdog_result(&rig), "success");
+}
+
+#[test]
+fn restart_on_watchdog_starts_the_service_again() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rig = Rig::new(
+        "watchdog-restart",
+        "svc.service",
+        &format!(
+            "Type=notify\nWatchdogSec=300ms\nWatchdogSignal=SIGTERM\nRestart=on-watchdog\nRestartSec=50ms\nStartLimitBurst=100\nExecStart={}\n",
+            helper("send:READY=1;wait:never")
+        ),
+    );
+    rig.request(JobType::Start);
+    rig.until("two restarts", |r| r.service().restarts() >= 2);
+    assert_eq!(rig.service().activations(), rig.service().restarts() + 1);
+    rig.request(JobType::Stop);
+    rig.until("the stop", |r| r.state() == Inactive);
+}
+
+#[test]
+fn execstart_gets_the_watchdog_in_its_environment_and_the_other_commands_do_not() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rig = Rig::new(
+        "watchdog-env",
+        "svc.service",
+        &format!(
+            "Type=notify\nWatchdogSec=7s\nExecStartPre={}\nExecStart={}\nExecStartPost={}\nExecStop={}\n",
+            helper("env:WATCHDOG_USEC:pre-usec;env:WATCHDOG_PID:pre-pid"),
+            helper("env:WATCHDOG_USEC:usec;env:WATCHDOG_PID:wpid;self:me;send:READY=1;wait:go-exit;exit:0"),
+            helper("env:WATCHDOG_USEC:post-usec;touch:post-done"),
+            helper("env:WATCHDOG_USEC:stop-usec;touch:stop-done"),
+        ),
+    );
+    rig.request(JobType::Start);
+    rig.until("the start", |r| {
+        r.state() == Active && r.marker("post-done")
+    });
+    assert_eq!(rig.read("usec"), "7000000");
+    assert_eq!(rig.read("wpid"), rig.read("me"));
+    for name in ["pre-usec", "pre-pid", "post-usec"] {
+        assert_eq!(rig.read(name), "unset", "{name}");
+    }
+    rig.request(JobType::Stop);
+    rig.until("the stop", |r| r.state() == Inactive);
+    assert_eq!(rig.read("stop-usec"), "unset");
+}
+
+#[test]
+fn a_service_without_a_watchdog_gets_none_in_its_environment() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rig = Rig::new(
+        "watchdog-none",
+        "svc.service",
+        &format!(
+            "Type=notify\nExecStart={}\n",
+            helper("env:WATCHDOG_USEC:usec;env:WATCHDOG_PID:wpid;send:READY=1;wait:go-exit;exit:0")
+        ),
+    );
+    rig.request(JobType::Start);
+    rig.until("the start", |r| r.state() == Active);
+    assert_eq!(rig.read("usec"), "unset");
+    assert_eq!(rig.read("wpid"), "unset");
+}
+
+#[test]
+fn only_the_main_process_may_ping_by_default() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // `WatchdogSec=` makes `NotifyAccess=main` the default: a child's pings don't count.
+    let mut rig = Rig::new(
+        "watchdog-access",
+        "svc.service",
+        &format!(
+            "Type=simple\nWatchdogSec=400ms\nWatchdogSignal=SIGTERM\nExecStart={}\n",
+            helper("child:WATCHDOG=1;wait:never")
+        ),
+    );
+    rig.request(JobType::Start);
+    rig.until("the watchdog", |r| r.state() == Failed);
+    assert_eq!(watchdog_result(&rig), "watchdog");
 }

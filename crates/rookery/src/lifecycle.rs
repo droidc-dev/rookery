@@ -17,8 +17,17 @@
 //! `start-limit-hit`. A start or restart job zeroes `NRestarts`; an automatic restart counts one. [`Service::reset_failed`] forgets the count, and so does
 //! [`Service::collect`], which the executor calls where systemd would unload the unit (an
 //! inactive service nothing keeps loaded starts afresh each time). `RuntimeMaxSec=` stops a
-//! service that has run too long, with `timeout`. Not here yet: the watchdog, `ExitType=cgroup`,
-//! `RuntimeRandomizedExtraSec=`, and acting on `STOPPING=1`,
+//! service that has run too long, with `timeout`.
+//!
+//! The watchdog (`WatchdogSec=`, `sd_notify(3)`) runs from `start-post` (so `Type=notify`'s from
+//! `READY=1`) until the service stops, reloads included: `WATCHDOG=1` starts the interval over, and
+//! `WATCHDOG_USEC=` replaces it from then on (`0` turns it off, and it needs no `WatchdogSec=`)
+//! until the service starts again. A missed deadline, or `WATCHDOG=trigger`, ends the service with
+//! result `watchdog`: it goes straight to `stop-watchdog` (no `ExecStop=`), where `WatchdogSignal=`
+//! (default `SIGABRT`) is sent and `TimeoutAbortSec=` runs, then on as any stop. `Restart=` treats
+//! it as systemd's table does. Both deadlines share the one [`Action::Timer`]: the earlier of the two.
+//!
+//! Not here yet: `ExitType=cgroup`, `RuntimeRandomizedExtraSec=`, and acting on `STOPPING=1`,
 //! which is accepted and otherwise ignored.
 
 use std::collections::VecDeque;
@@ -76,6 +85,8 @@ pub enum SubState {
     /// Waiting for `READY=1` after `RELOADING=1`.
     ReloadNotify,
     Stop,
+    /// Killed for the watchdog: `WatchdogSignal=` sent, `TimeoutAbortSec=` running.
+    StopWatchdog,
     StopSigterm,
     StopSigkill,
     StopPost,
@@ -100,6 +111,7 @@ impl SubState {
             SubState::ReloadSignal => "reload-signal",
             SubState::ReloadNotify => "reload-notify",
             SubState::Stop => "stop",
+            SubState::StopWatchdog => "stop-watchdog",
             SubState::StopSigterm => "stop-sigterm",
             SubState::StopSigkill => "stop-sigkill",
             SubState::StopPost => "stop-post",
@@ -124,6 +136,7 @@ impl SubState {
                 ActiveState::Reloading
             }
             SubState::Stop
+            | SubState::StopWatchdog
             | SubState::StopSigterm
             | SubState::StopSigkill
             | SubState::StopPost
@@ -149,6 +162,8 @@ pub enum ServiceResult {
     Resources,
     /// It was started more often than `StartLimitBurst=` allows.
     StartLimitHit,
+    /// It missed its watchdog deadline, or asked for `WATCHDOG=trigger`.
+    Watchdog,
 }
 
 impl ServiceResult {
@@ -162,6 +177,7 @@ impl ServiceResult {
             ServiceResult::Protocol => "protocol",
             ServiceResult::Resources => "resources",
             ServiceResult::StartLimitHit => "start-limit-hit",
+            ServiceResult::Watchdog => "watchdog",
         }
     }
 }
@@ -269,6 +285,14 @@ pub struct Service {
     deadline: Option<Instant>,
     /// The deadline the timeout setting gave, before `EXTEND_TIMEOUT_USEC=`.
     configured_deadline: Option<Instant>,
+    /// When the watchdog last started over (entering `start-post`, or `WATCHDOG=1`).
+    watchdog_since: Option<Instant>,
+    /// When the watchdog runs out, if it runs ([`Service::watchdog_state`] says where it does).
+    watchdog_at: Option<Instant>,
+    /// `WATCHDOG_USEC=`: replaces `WatchdogSec=` until the next start; zero turns the watchdog off.
+    watchdog_override: Option<Duration>,
+    /// The time of the last [`Action::Timer`] given, which the manager keeps until it fires.
+    timer_sent: Option<Instant>,
     /// The main process's last exit: code, or signal.
     main_exit: Option<(Option<i32>, Option<i32>)>,
     /// `Type=forking` with `PIDFile=`: the start waits for the file to name the main process.
@@ -318,6 +342,10 @@ impl Service {
             empty: true,
             deadline: None,
             configured_deadline: None,
+            watchdog_since: None,
+            watchdog_at: None,
+            watchdog_override: None,
+            timer_sent: None,
             main_exit: None,
             awaiting_pid_file: false,
             stop_requested: false,
@@ -428,6 +456,7 @@ impl Service {
                 }
             }
             SubState::Stop
+            | SubState::StopWatchdog
             | SubState::StopSigterm
             | SubState::StopSigkill
             | SubState::StopPost
@@ -793,7 +822,76 @@ impl Service {
                 _ => {}
             }
         }
+        self.notify_watchdog(now, notification);
         self.take()
+    }
+
+    /// `WATCHDOG=1`, `WATCHDOG=trigger` and `WATCHDOG_USEC=`, while the watchdog may run
+    /// ([`Service::watchdog_state`]). A new `WATCHDOG_USEC=` is a ping too; a zero one, or one that
+    /// is `infinity` in systemd's microseconds, turns the watchdog off.
+    fn notify_watchdog(&mut self, now: Instant, notification: &Notification) {
+        if !self.watchdog_state() {
+            return;
+        }
+        if let Some(usec) = notification.watchdog_usec {
+            let infinity = Duration::from_micros(u64::MAX);
+            self.watchdog_override = Some(if usec >= infinity {
+                Duration::ZERO
+            } else {
+                usec
+            });
+            self.reset_watchdog(now);
+        }
+        match notification.watchdog {
+            Some(notify::Watchdog::Ping) => self.reset_watchdog(now),
+            Some(notify::Watchdog::Trigger) => self.watchdog_expired(now),
+            None => {}
+        }
+    }
+
+    /// The watchdog interval in force: `WATCHDOG_USEC=`'s, else `WatchdogSec=`'s. `None` if there
+    /// is none, which also is how `0` and `infinity` read.
+    #[must_use]
+    pub fn watchdog(&self) -> Option<Duration> {
+        self.watchdog_override
+            .or(self.config.watchdog)
+            .filter(|d| !d.is_zero())
+    }
+
+    /// Whether the watchdog may be armed: from `ExecStartPost=` (and `READY=1`, for the types that
+    /// wait for it) until the service is stopping, which a reload doesn't interrupt. A ping while
+    /// the service is still starting arms it too.
+    fn watchdog_state(&self) -> bool {
+        matches!(
+            self.state,
+            SubState::Start
+                | SubState::StartPost
+                | SubState::Running
+                | SubState::Reload
+                | SubState::ReloadSignal
+                | SubState::ReloadNotify
+        )
+    }
+
+    /// The watchdog interval starts over from `now`.
+    fn reset_watchdog(&mut self, now: Instant) {
+        self.watchdog_since = Some(now);
+        self.watchdog_at = match self.watchdog() {
+            Some(interval) => now.checked_add(interval),
+            None => None,
+        };
+        self.sync_timer();
+    }
+
+    /// The watchdog ran out, or the service asked (`WATCHDOG=trigger`): it is killed with
+    /// `WatchdogSignal=`, without `ExecStop=`, and fails with result `watchdog`.
+    fn watchdog_expired(&mut self, now: Instant) {
+        self.watchdog_at = None;
+        self.fail(ServiceResult::Watchdog);
+        // What was still to run in this state is given up with the processes.
+        self.commands.clear();
+        self.reload_notified = ReloadNotified::None;
+        self.enter_signal(now, SubState::StopWatchdog);
     }
 
     /// `FDSTORE=1` and `FDSTOREREMOVE=1` (`sd_notify(3)`), from a sender that may notify. An
@@ -837,11 +935,27 @@ impl Service {
         }
     }
 
-    /// The timer from the last [`Action::Timer`] fired. Early calls are ignored.
+    /// The timer from the last [`Action::Timer`] fired: the watchdog ran out, or the state's
+    /// deadline passed. Early calls are ignored.
     pub fn timer(&mut self, now: Instant) -> Vec<Action> {
-        if self.deadline.is_none_or(|d| now < d) {
+        let watchdog_due = self.watchdog_state() && self.watchdog_at.is_some_and(|w| now >= w);
+        let deadline_due = self.deadline.is_some_and(|d| now >= d);
+        if !watchdog_due && !deadline_due {
             return Vec::new();
         }
+        // The manager forgot the timer when it fired; the other deadline, if any, is sent again.
+        self.timer_sent = None;
+        if watchdog_due {
+            self.watchdog_expired(now);
+        }
+        // The watchdog's own stop has its own, later deadline.
+        if self.deadline.is_some_and(|d| now >= d) {
+            self.deadline_passed(now);
+        }
+        self.take()
+    }
+
+    fn deadline_passed(&mut self, now: Instant) {
         self.deadline = None;
         self.configured_deadline = None;
         match self.state {
@@ -859,7 +973,7 @@ impl Service {
                 self.fail(ServiceResult::Timeout);
                 self.enter_signal(now, SubState::StopSigterm);
             }
-            SubState::StopSigterm => {
+            SubState::StopSigterm | SubState::StopWatchdog => {
                 self.fail(ServiceResult::Timeout);
                 if self.config.send_sigkill {
                     self.enter_signal(now, SubState::StopSigkill);
@@ -891,10 +1005,14 @@ impl Service {
             }
             _ => {}
         }
-        self.take()
     }
 
     fn take(&mut self) -> Vec<Action> {
+        // The watchdog doesn't outlive the states it runs in.
+        if !self.watchdog_state() {
+            self.watchdog_at = None;
+        }
+        self.sync_timer();
         std::mem::take(&mut self.actions)
     }
 
@@ -909,9 +1027,21 @@ impl Service {
         if deadline.is_none() {
             self.configured_deadline = None;
         }
-        if self.deadline != deadline {
-            self.deadline = deadline;
-            self.actions.push(Action::Timer(deadline));
+        self.deadline = deadline;
+        self.sync_timer();
+    }
+
+    /// Tells the manager the next time to call [`Service::timer`] if it changed: the earlier of the
+    /// state's deadline and the watchdog's.
+    fn sync_timer(&mut self) {
+        let watchdog = self.watchdog_at.filter(|_| self.watchdog_state());
+        let next = match (self.deadline, watchdog) {
+            (Some(d), Some(w)) => Some(d.min(w)),
+            (d, w) => d.or(w),
+        };
+        if self.timer_sent != next {
+            self.timer_sent = next;
+            self.actions.push(Action::Timer(next));
         }
     }
 
@@ -948,6 +1078,9 @@ impl Service {
         }
         self.activations += 1;
         self.running_since = None;
+        self.watchdog_since = None;
+        self.watchdog_at = None;
+        self.watchdog_override = None;
         self.result = ServiceResult::Success;
         self.main_exit = None;
         self.awaiting_pid_file = false;
@@ -1192,6 +1325,7 @@ impl Service {
 
     fn enter_start_post(&mut self, now: Instant) {
         self.state = SubState::StartPost;
+        self.reset_watchdog(now);
         let commands = self.config.exec_start_post.clone();
         self.run_commands(now, commands);
     }
@@ -1269,6 +1403,8 @@ impl Service {
         let final_kill = matches!(state, SubState::StopSigkill | SubState::FinalSigkill);
         let signal = if final_kill {
             self.config.final_kill_signal
+        } else if state == SubState::StopWatchdog {
+            self.config.watchdog_signal
         } else if self.restarting {
             self.config
                 .restart_kill_signal
@@ -1306,7 +1442,12 @@ impl Service {
                 }
             }
         }
-        self.arm(now, self.config.timeout_stop);
+        let timeout = if state == SubState::StopWatchdog {
+            self.config.timeout_abort
+        } else {
+            self.config.timeout_stop
+        };
+        self.arm(now, timeout);
     }
 
     /// Whether nothing the current signal state waits for is left.
@@ -1321,7 +1462,8 @@ impl Service {
     fn check_signal_state(&mut self, now: Instant) {
         let signalling = matches!(
             self.state,
-            SubState::StopSigterm
+            SubState::StopWatchdog
+                | SubState::StopSigterm
                 | SubState::StopSigkill
                 | SubState::FinalSigterm
                 | SubState::FinalSigkill
@@ -1334,10 +1476,13 @@ impl Service {
         } else if self.config.kill_mode == KillMode::Mixed
             && self.main_pid.is_none()
             && self.config.send_sigkill
-            && matches!(self.state, SubState::StopSigterm | SubState::FinalSigterm)
+            && matches!(
+                self.state,
+                SubState::StopWatchdog | SubState::StopSigterm | SubState::FinalSigterm
+            )
         {
             // `KillMode=mixed`: once the main process is gone, the rest get the final signal.
-            let next = if self.state == SubState::StopSigterm {
+            let next = if self.state != SubState::FinalSigterm {
                 SubState::StopSigkill
             } else {
                 SubState::FinalSigkill
@@ -1348,7 +1493,9 @@ impl Service {
 
     fn leave_signal_state(&mut self, now: Instant) {
         match self.state {
-            SubState::StopSigterm | SubState::StopSigkill => self.enter_stop_post(now),
+            SubState::StopWatchdog | SubState::StopSigterm | SubState::StopSigkill => {
+                self.enter_stop_post(now);
+            }
             _ => self.enter_dead(now),
         }
     }
@@ -1385,7 +1532,9 @@ impl Service {
         } else {
             SubState::Dead
         };
-        let job = if failed && self.job == Some(Job::Start) {
+        // A reload job the watchdog interrupted ends with the stop, as systemd's does (cancelled
+        // there, which the executor doesn't end a job with: it fails here).
+        let job = if failed && matches!(self.job, Some(Job::Start | Job::Reload)) {
             JobResult::Failed
         } else {
             JobResult::Done
@@ -1407,6 +1556,7 @@ impl Service {
             },
             ServiceResult::Signal => ExitCause::Signal { clean: false },
             ServiceResult::Timeout => ExitCause::Timeout,
+            ServiceResult::Watchdog => ExitCause::Watchdog,
             ServiceResult::ExitCode | ServiceResult::Protocol | ServiceResult::Resources => {
                 ExitCause::Code { clean: false }
             }
@@ -2288,6 +2438,7 @@ mod tests {
             (SubState::Running, "running", "active"),
             (SubState::Exited, "exited", "active"),
             (SubState::Stop, "stop", "deactivating"),
+            (SubState::StopWatchdog, "stop-watchdog", "deactivating"),
             (SubState::StopSigterm, "stop-sigterm", "deactivating"),
             (SubState::StopSigkill, "stop-sigkill", "deactivating"),
             (SubState::StopPost, "stop-post", "deactivating"),
@@ -2993,5 +3144,420 @@ mod tests {
         actions.extend(t.exit(100, 0));
         actions.extend(t.gone());
         assert!(!actions.iter().any(|a| a.starts_with("fd ")), "{actions:?}");
+    }
+
+    // ---- The watchdog.
+
+    /// A running `Type=simple` service with `settings` (and a main process 100) at time 0.
+    fn watched(settings: &str) -> T {
+        let mut t = service(&format!("ExecStart=/bin/main\n{settings}"));
+        t.start();
+        t.spawned(Role::Main, 100);
+        t
+    }
+
+    #[test]
+    fn the_watchdog_starts_with_the_service_and_a_ping_starts_it_over() {
+        let mut t = service("ExecStart=/bin/main\nWatchdogSec=2\n");
+        assert_eq!(t.service.watchdog(), Some(Duration::from_secs(2)));
+        assert_eq!(t.start(), ["timer 90", "spawn main /bin/main (fork)"]);
+        // It runs from the start-post state, so the start timeout is no longer the next one.
+        assert_eq!(t.spawned(Role::Main, 100), ["timer 2", "job Done"]);
+        assert_eq!(t.state(), "running");
+        // From the service's own pid, which `WatchdogSec=` makes `NotifyAccess=main`.
+        t.at(1.5);
+        assert_eq!(t.notify(150, "WATCHDOG=1"), [] as [String; 0]);
+        assert_eq!(t.notify(100, "WATCHDOG=1"), ["timer 3.5"]);
+        t.at(2.0);
+        assert_eq!(t.notify(100, "WATCHDOG=1"), ["timer 4"]);
+        // The first deadline passing early changes nothing, nor does any timer before the next.
+        assert_eq!(t.timer(2.5), [] as [String; 0]);
+        assert_eq!(t.state(), "running");
+        assert_eq!(t.service.result(), ServiceResult::Success);
+    }
+
+    #[test]
+    fn a_missed_watchdog_kills_the_service_with_the_watchdog_signal_and_fails_it() {
+        let mut t = watched("WatchdogSec=2\nTimeoutAbortSec=5\nTimeoutStopSec=30\nExecStop=/bin/stop\nExecStopPost=/bin/post\n");
+        // No `ExecStop=`: the signal goes out at once, and `TimeoutAbortSec=` runs.
+        assert_eq!(t.timer(2.0), ["kill All 6", "kill All 18", "timer 7"]);
+        assert_eq!(t.state(), "stop-watchdog");
+        assert_eq!(t.service.active_state(), ActiveState::Deactivating);
+        assert_eq!(t.service.result(), ServiceResult::Watchdog);
+        assert_eq!(t.service.result().as_str(), "watchdog");
+        // Once it is gone `ExecStopPost=` runs, and the result stays.
+        assert_eq!(t.killed(100, 6), [] as [String; 0]);
+        assert_eq!(t.gone(), ["timer 32", "spawn control /bin/post"]);
+        assert_eq!(t.state(), "stop-post");
+        t.spawned(Role::Control, 101);
+        // Whatever the stop-post command left is signalled before the service is down.
+        assert_eq!(t.exit(101, 0), ["kill All 15", "kill All 18"]);
+        assert_eq!(t.state(), "final-sigterm");
+        assert_eq!(t.gone(), ["timer off"]);
+        assert_eq!(t.state(), "failed");
+        assert_eq!(t.service.result(), ServiceResult::Watchdog);
+    }
+
+    #[test]
+    fn a_service_that_ignores_the_watchdog_signal_is_killed_when_the_abort_timeout_ends() {
+        let mut t = watched("WatchdogSec=1\nTimeoutAbortSec=3\nWatchdogSignal=SIGTERM\n");
+        assert_eq!(t.timer(1.0), ["kill All 15", "kill All 18", "timer 4"]);
+        assert_eq!(t.timer(3.9), [] as [String; 0]);
+        assert_eq!(t.timer(4.0), ["kill All 9", "timer 94"]);
+        assert_eq!(t.state(), "stop-sigkill");
+        assert_eq!(t.service.result(), ServiceResult::Watchdog);
+        // Without `SendSIGKILL=` it goes on to stop-post instead.
+        let mut t = watched("WatchdogSec=1\nTimeoutAbortSec=3\nSendSIGKILL=no\n");
+        t.timer(1.0);
+        assert_eq!(t.timer(4.0), ["kill All 15", "kill All 18", "timer 94"]);
+        assert_eq!(t.state(), "final-sigterm");
+        assert_eq!(t.service.result(), ServiceResult::Watchdog);
+    }
+
+    #[test]
+    fn the_watchdog_signal_and_the_abort_timeout_default_as_systemd_does() {
+        let mut t = watched("WatchdogSec=1\nTimeoutStopSec=7\n");
+        assert_eq!(t.timer(1.0), ["kill All 6", "kill All 18", "timer 8"]);
+        let mut t = watched("WatchdogSec=1\nTimeoutStopSec=7\nTimeoutAbortSec=infinity\n");
+        // No timeout to wait for: the one the watchdog had is gone, and none comes.
+        assert_eq!(t.timer(1.0), ["kill All 6", "kill All 18"]);
+        assert_eq!(t.timer(1000.0), [] as [String; 0]);
+        assert_eq!(t.state(), "stop-watchdog");
+    }
+
+    #[test]
+    fn a_watchdog_stop_signals_what_kill_mode_says() {
+        let mut t = watched("WatchdogSec=1\nKillMode=process\nSendSIGHUP=yes\n");
+        t.spawned(Role::Control, 101);
+        assert_eq!(
+            t.timer(1.0),
+            [
+                "kill Main 6",
+                "kill Main 18",
+                "kill Main 1",
+                "kill Control 6",
+                "kill Control 18",
+                "kill Control 1",
+                "timer 91"
+            ]
+        );
+        // `mixed`: the main process first, then the rest when it is gone.
+        let mut t = watched("WatchdogSec=1\nKillMode=mixed\n");
+        assert_eq!(t.timer(1.0), ["kill Main 6", "kill Main 18", "timer 91"]);
+        t.spawned(Role::Control, 101);
+        assert_eq!(t.killed(100, 6), ["kill All 9"]);
+        assert_eq!(t.state(), "stop-sigkill");
+        assert_eq!(t.service.result(), ServiceResult::Watchdog);
+    }
+
+    #[test]
+    fn a_watchdog_stop_goes_on_to_stop_post_whichever_way_the_processes_end() {
+        let mut t = watched("WatchdogSec=1\n");
+        t.timer(1.0);
+        t.killed(100, 6);
+        t.gone();
+        assert_eq!(t.state(), "failed");
+        // `KillMode=none` signals nothing and doesn't wait.
+        let mut t = watched("WatchdogSec=1\nKillMode=none\n");
+        assert_eq!(t.timer(1.0), [] as [String; 0]);
+        assert_eq!(t.state(), "failed");
+        assert_eq!(t.service.result(), ServiceResult::Watchdog);
+    }
+
+    #[test]
+    fn restart_treats_a_watchdog_failure_as_the_table_says() {
+        for (restart, restarts) in [
+            ("no", false),
+            ("on-success", false),
+            ("on-abort", false),
+            ("on-failure", true),
+            ("on-abnormal", true),
+            ("on-watchdog", true),
+            ("always", true),
+        ] {
+            let mut t = watched(&format!("WatchdogSec=1\nRestart={restart}\nRestartSec=2\n"));
+            t.timer(1.0);
+            t.killed(100, 6);
+            t.gone();
+            assert_eq!(
+                t.state(),
+                if restarts { "auto-restart" } else { "failed" },
+                "{restart}"
+            );
+            assert_eq!(t.service.result(), ServiceResult::Watchdog, "{restart}");
+        }
+        // And the next run is a new one: the result and the watchdog start afresh.
+        let mut t = watched("WatchdogSec=1\nRestart=on-watchdog\nRestartSec=2\n");
+        t.timer(1.0);
+        t.killed(100, 6);
+        t.gone();
+        t.timer(3.0);
+        assert_eq!(t.service.restarts(), 1);
+        assert_eq!(t.service.result(), ServiceResult::Success);
+        t.spawned(Role::Main, 110);
+        assert_eq!(t.state(), "running");
+        assert_eq!(t.timer(4.0)[..1], ["kill All 6"]);
+    }
+
+    #[test]
+    fn a_restart_prevent_status_still_holds_back_a_restart_after_the_watchdog() {
+        let mut t = watched("WatchdogSec=1\nRestart=always\nRestartPreventExitStatus=SIGABRT\n");
+        t.timer(1.0);
+        t.killed(100, 6);
+        t.gone();
+        assert_eq!(t.state(), "failed");
+    }
+
+    #[test]
+    fn the_watchdog_trigger_needs_no_watchdog_and_skips_exec_stop() {
+        let mut t = watched("NotifyAccess=main\nExecStop=/bin/stop\nExecStopPost=/bin/post\n");
+        assert_eq!(t.service.watchdog(), None);
+        assert_eq!(t.service.config().notify_access, NotifyAccess::Main);
+        // Only from who may notify.
+        assert_eq!(t.notify(150, "WATCHDOG=trigger"), [] as [String; 0]);
+        assert_eq!(
+            t.notify(100, "WATCHDOG=trigger"),
+            ["kill All 6", "kill All 18", "timer 90"]
+        );
+        assert_eq!(t.state(), "stop-watchdog");
+        assert_eq!(t.service.result(), ServiceResult::Watchdog);
+        // In the stop that follows, nothing more is heard of the watchdog.
+        assert_eq!(t.notify(100, "WATCHDOG=trigger"), [] as [String; 0]);
+        assert_eq!(
+            t.notify(100, "WATCHDOG=1\nWATCHDOG_USEC=1000"),
+            [] as [String; 0]
+        );
+        assert_eq!(t.service.watchdog(), None);
+    }
+
+    #[test]
+    fn a_trigger_that_comes_with_ready_or_a_ping_still_triggers() {
+        let mut t = service("Type=notify\nExecStart=/bin/main\nWatchdogSec=5\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        assert_eq!(
+            t.notify(100, "READY=1\nWATCHDOG=trigger"),
+            [
+                "timer 5",
+                "job Done",
+                "kill All 6",
+                "kill All 18",
+                "timer 90"
+            ]
+        );
+        assert_eq!(t.state(), "stop-watchdog");
+        assert_eq!(t.service.result(), ServiceResult::Watchdog);
+    }
+
+    #[test]
+    fn a_new_watchdog_usec_replaces_the_interval_from_now_and_zero_turns_it_off() {
+        let mut t = watched("WatchdogSec=2\n");
+        t.at(1.0);
+        assert_eq!(t.notify(100, "WATCHDOG_USEC=5000000"), ["timer 6"]);
+        assert_eq!(t.service.watchdog(), Some(Duration::from_secs(5)));
+        // The same again changes nothing; a shorter one pulls the deadline in.
+        assert_eq!(t.notify(100, "WATCHDOG_USEC=5000000"), [] as [String; 0]);
+        t.at(2.0);
+        assert_eq!(t.notify(100, "WATCHDOG_USEC=1500000"), ["timer 3.5"]);
+        // `0` and systemd's `infinity` disable it, `WATCHDOG=1` has nothing to start over, and
+        // the deadline is no longer there.
+        t.at(3.0);
+        assert_eq!(t.notify(100, "WATCHDOG_USEC=0"), ["timer off"]);
+        assert_eq!(t.service.watchdog(), None);
+        assert_eq!(t.notify(100, "WATCHDOG=1"), [] as [String; 0]);
+        assert_eq!(t.timer(100.0), [] as [String; 0]);
+        assert_eq!(t.notify(100, "WATCHDOG_USEC=2000000"), ["timer 102"]);
+        assert_eq!(
+            t.notify(100, "WATCHDOG_USEC=18446744073709551615"),
+            ["timer off"]
+        );
+        // Not a number of microseconds: ignored.
+        assert_eq!(t.notify(100, "WATCHDOG_USEC=infinity"), [] as [String; 0]);
+        assert_eq!(t.service.watchdog(), None);
+    }
+
+    #[test]
+    fn watchdog_usec_arms_a_service_with_no_watchdog_and_lasts_until_the_next_start() {
+        let mut t = watched("NotifyAccess=main\nRestart=always\nRestartSec=1\n");
+        t.at(1.0);
+        assert_eq!(t.notify(100, "WATCHDOG_USEC=1500000"), ["timer 2.5"]);
+        assert_eq!(t.timer(2.5)[..1], ["kill All 6"]);
+        t.killed(100, 6);
+        t.gone();
+        assert_eq!(t.state(), "auto-restart");
+        // The service starts over with none.
+        t.timer(3.6);
+        assert_eq!(t.service.watchdog(), None);
+        t.spawned(Role::Main, 101);
+        assert_eq!(t.state(), "running");
+        assert_eq!(t.timer(100.0), [] as [String; 0]);
+    }
+
+    #[test]
+    fn a_notify_service_has_no_watchdog_until_it_is_ready_unless_it_pings() {
+        let mut t =
+            service("Type=notify\nExecStart=/bin/main\nWatchdogSec=2\nTimeoutStartSec=30\n");
+        assert_eq!(t.start(), ["timer 30", "spawn main /bin/main"]);
+        t.spawned(Role::Main, 100);
+        assert_eq!(t.timer(2.5), [] as [String; 0]);
+        assert_eq!(t.state(), "start");
+        t.at(5.0);
+        assert_eq!(t.notify(100, "READY=1"), ["timer 7", "job Done"]);
+        assert_eq!(t.state(), "running");
+
+        // A ping while starting arms it, as it does in systemd; READY=1 starts it over.
+        let mut t =
+            service("Type=notify\nExecStart=/bin/main\nWatchdogSec=2\nTimeoutStartSec=30\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.at(1.0);
+        assert_eq!(t.notify(100, "WATCHDOG=1"), ["timer 3"]);
+        t.at(2.0);
+        assert_eq!(t.notify(100, "READY=1"), ["timer 4", "job Done"]);
+        // And a ping that is late fails the start, whose job fails with the service.
+        let mut t =
+            service("Type=notify\nExecStart=/bin/main\nWatchdogSec=2\nTimeoutStartSec=30\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.at(1.0);
+        t.notify(100, "WATCHDOG=1");
+        assert_eq!(t.timer(3.0)[..2], ["kill All 6", "kill All 18"]);
+        t.killed(100, 6);
+        assert_eq!(t.gone(), ["timer off", "job Failed"]);
+        assert_eq!(t.service.result(), ServiceResult::Watchdog);
+    }
+
+    #[test]
+    fn the_watchdog_runs_during_exec_start_post_and_fails_the_start() {
+        let mut t = service("ExecStart=/bin/main\nExecStartPost=/bin/post\nExecStartPost=/bin/never\nWatchdogSec=2\n");
+        t.start();
+        assert_eq!(
+            t.spawned(Role::Main, 100),
+            ["timer 2", "spawn control /bin/post"]
+        );
+        t.spawned(Role::Control, 101);
+        assert_eq!(t.state(), "start-post");
+        // The commands left aren't run, even if the one running ends well.
+        assert_eq!(t.timer(2.0)[..2], ["kill All 6", "kill All 18"]);
+        assert_eq!(t.exit(101, 0), [] as [String; 0]);
+        t.killed(100, 6);
+        assert_eq!(t.gone(), ["timer off", "job Failed"]);
+        assert_eq!(t.state(), "failed");
+        assert_eq!(t.service.result(), ServiceResult::Watchdog);
+    }
+
+    #[test]
+    fn the_watchdog_is_off_while_stopping_and_does_not_come_back_with_a_restart_job() {
+        let mut t = watched("WatchdogSec=2\nExecStop=/bin/stop\nExecStopPost=/bin/post\n");
+        // Stopping, the watchdog's deadline goes and the stop's own comes.
+        assert_eq!(t.stop(), ["timer 90", "spawn control /bin/stop"]);
+        assert_eq!(t.timer(10.0), [] as [String; 0]);
+        assert_eq!(t.state(), "stop");
+        t.spawned(Role::Control, 101);
+        assert_eq!(t.exit(101, 0)[0], "kill All 15");
+        t.killed(100, 15);
+        t.gone();
+        assert_eq!(t.state(), "stop-post");
+        assert_eq!(t.service.result(), ServiceResult::Success);
+        // A pinged `WATCHDOG=1` in a state with no watchdog does nothing either.
+        assert_eq!(t.notify(100, "WATCHDOG=1"), [] as [String; 0]);
+    }
+
+    #[test]
+    fn the_watchdog_is_off_in_an_exited_service() {
+        let mut t = watched("WatchdogSec=2\nRemainAfterExit=yes\n");
+        assert_eq!(t.exit(100, 0), ["timer off"]);
+        assert_eq!(t.state(), "exited");
+        assert_eq!(t.timer(10.0), [] as [String; 0]);
+        assert_eq!(t.service.result(), ServiceResult::Success);
+    }
+
+    #[test]
+    fn the_watchdog_and_the_runtime_limit_share_the_timer() {
+        let mut t = watched("WatchdogSec=2\nRuntimeMaxSec=10\n");
+        // The earlier of the two is the timer.
+        t.at(1.0);
+        assert_eq!(t.notify(100, "WATCHDOG=1"), ["timer 3"]);
+        t.at(8.5);
+        // 10.5 is past the runtime limit, which is the timer from here on...
+        assert_eq!(t.notify(100, "WATCHDOG=1"), ["timer 10"]);
+        t.at(9.0);
+        assert_eq!(t.notify(100, "WATCHDOG=1"), [] as [String; 0]);
+        // ...and the one that fires: this is the runtime limit, a timeout, and no watchdog.
+        assert_eq!(t.timer(10.0)[..2], ["kill All 15", "kill All 18"]);
+        assert_eq!(t.service.result(), ServiceResult::Timeout);
+        assert_eq!(t.state(), "stop-sigterm");
+    }
+
+    #[test]
+    fn a_reload_does_not_start_the_watchdog_over_and_a_late_one_leaves_it_running() {
+        let mut t = watched("WatchdogSec=10\nExecReload=/bin/reload\nTimeoutStartSec=3\n");
+        t.at(1.0);
+        assert_eq!(t.reload(), ["timer 4", "spawn control /bin/reload"]);
+        assert_eq!(t.state(), "reload");
+        t.spawned(Role::Control, 101);
+        // The reload is late: it fails, and the watchdog's deadline is the timer again.
+        let late = t.timer(4.0);
+        assert_eq!(late, ["kill Process(101) 15", "timer 10", "job Failed"]);
+        assert_eq!(t.state(), "running");
+        // The watchdog went on from the start of the service, not from the reload.
+        assert_eq!(t.timer(10.0)[..2], ["kill All 6", "kill All 18"]);
+    }
+
+    #[test]
+    fn a_watchdog_that_runs_out_during_a_reload_ends_the_reload_and_the_service() {
+        let mut t = watched("WatchdogSec=2\nExecReload=/bin/reload\n");
+        t.at(1.0);
+        t.reload();
+        t.spawned(Role::Control, 101);
+        assert_eq!(t.timer(2.0), ["kill All 6", "kill All 18", "timer 92"]);
+        assert_eq!(t.state(), "stop-watchdog");
+        assert_eq!(t.service.active_state(), ActiveState::Deactivating);
+        assert_eq!(t.service.result(), ServiceResult::Watchdog);
+        // The reload job lasts as long as the stop, and fails with it. The reload command's exit
+        // is of no more interest.
+        assert_eq!(t.exit(101, 0), [] as [String; 0]);
+        assert_eq!(t.killed(100, 6), [] as [String; 0]);
+        assert_eq!(t.gone(), ["timer off", "job Failed"]);
+        assert_eq!(t.state(), "failed");
+    }
+
+    #[test]
+    fn a_ping_during_a_reload_that_the_service_began_itself_starts_the_watchdog_over() {
+        let mut t = service("Type=notify\nExecStart=/bin/main\nWatchdogSec=2\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.notify(100, "READY=1");
+        t.at(1.0);
+        t.notify(100, "RELOADING=1");
+        assert_eq!(t.state(), "reload-notify");
+        assert_eq!(t.service.active_state(), ActiveState::Reloading);
+        // The reload's own deadline is the start timeout's, 90s: the watchdog's is the timer.
+        assert_eq!(t.notify(100, "WATCHDOG=1"), ["timer 3"]);
+        assert_eq!(t.timer(2.5), [] as [String; 0]);
+        assert_eq!(t.timer(3.0)[..2], ["kill All 6", "kill All 18"]);
+    }
+
+    #[test]
+    fn deadlines_that_come_together_are_handled_one_at_a_time() {
+        // The watchdog first: it is a stop of its own, whose timeout starts from now.
+        let mut t = watched("WatchdogSec=2\nRuntimeMaxSec=2\n");
+        assert_eq!(t.timer(2.0), ["kill All 6", "kill All 18", "timer 92"]);
+        assert_eq!(t.service.result(), ServiceResult::Watchdog);
+        assert_eq!(t.state(), "stop-watchdog");
+        // A deadline that goes before the watchdog's leaves the watchdog's timer in place.
+        let mut t = watched("WatchdogSec=10\nRuntimeMaxSec=2\n");
+        let a = t.timer(2.0);
+        assert_eq!(a[..2], ["kill All 15", "kill All 18"]);
+        assert_eq!(t.service.result(), ServiceResult::Timeout);
+        // And one that fires with the watchdog still to come, in a state the watchdog runs in,
+        // sends the watchdog's again.
+        let mut t =
+            service("Type=notify\nExecStart=/bin/main\nWatchdogSec=10\nTimeoutStartSec=3\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.notify(100, "WATCHDOG=1");
+        assert_eq!(t.timer(3.0)[..2], ["kill All 15", "kill All 18"]);
+        assert_eq!(t.service.result(), ServiceResult::Timeout);
     }
 }

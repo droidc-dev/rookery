@@ -1,0 +1,17 @@
+# WatchdogSignal= replaces SIGABRT, and a service that takes it and exits cleanly still fails
+# with result watchdog.
+--- term.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=simple
+WatchdogSec=500ms
+WatchdogSignal=SIGTERM
+TimeoutAbortSec=5s
+ExecStart=/bin/sh -c 'trap "echo got-term >> @LOG@; exit 0" TERM; sleep 300 & wait'
+ExecStopPost=/bin/sh -c 'echo "%n stop-post $$SERVICE_RESULT $$EXIT_CODE $$EXIT_STATUS" >> @LOG@'
+--- script
+start term.service
+sleep 2000
+checkpoint
