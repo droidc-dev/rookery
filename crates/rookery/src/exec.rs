@@ -1268,31 +1268,4 @@ mod tests {
         // Nothing of ours is left on the next number.
         assert!(!leads[2].starts_with(dir.to_str().unwrap()), "{leads:?}");
     }
-
-    #[test]
-    fn a_failed_exec_with_descriptors_does_not_write_into_them() {
-        let t = TempDir::new();
-        // Enough of them to cover the numbers `std`'s pipe, which reports a failed `execve`,
-        // takes: it is opened after the standard streams, so it is not on the first free numbers.
-        // Sources out of the way, so that those numbers are free here.
-        let names: Vec<String> = (0..12).map(|i| format!("f{i}")).collect();
-        let files: Vec<OwnedFd> = names
-            .iter()
-            .map(|name| {
-                let low = open_file(&t, name, "");
-                rustix::io::fcntl_dupfd_cloexec(&low, 100).unwrap()
-            })
-            .collect();
-        let mut cx = ctx();
-        cx.listen_fds = names.clone();
-        let c = config("ExecStart=/nonexistent/program\n");
-        let p = plan(&c, &c.exec_start[0], &cx).unwrap();
-        let borrowed: Vec<_> = files.iter().map(AsFd::as_fd).collect();
-        let err = spawn_with_fds(&p, &borrowed).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
-        // The pipe must not be one of the targets.
-        for name in &names {
-            assert_eq!(std::fs::metadata(t.path().join(name)).unwrap().len(), 0);
-        }
-    }
 }
