@@ -1,0 +1,548 @@
+//! `Type=notify` services through the runner on a real notify socket: the state sequence a
+//! service's `sd_notify` messages drive, and who may send them (`NotifyAccess=`, the sender's pid
+//! from `SO_PASSCRED`).
+//!
+//! The services are this test binary again: run with `--exact helper_process` and a script of steps
+//! as its last argument, [`helper_process`] plays a service (it does nothing in a normal run), so
+//! the test needs no tools from the host. Steps are separated by `;`, their fields by `:`, and
+//! inside a message `|` is a newline, `NOW` the monotonic clock in microseconds and `CHILD` the
+//! pid of the process started last:
+//!
+//! - `send:MSG`, `sendfd:MSG:FILE` (with a descriptor of `FILE`), `child:MSG` (a process of its
+//!   own sends it, and is waited for) and `daemon:NAME` (a process left running until `stop-NAME`
+//!   exists);
+//! - `wait:FILE` and `touch:FILE`, `sleep:MS`, `exit:CODE`;
+//! - `self:FILE` and `pid:FILE` (write this process's pid, and the last started one's),
+//!   `env:NAME:FILE` and `readfd:N:FILE` (write what a variable or descriptor holds, or `unset`).
+//!
+//! Files are in the directory the test and its services share. Its own test binary, because it
+//! makes the process a child subreaper, which is process-wide.
+
+use std::fs::File;
+use std::io::{IoSlice, Read};
+use std::mem::{ManuallyDrop, MaybeUninit};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixDatagram;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use rookery::condition::Host;
+use rookery::executor::JobResult;
+use rookery::graph::DependencyGraph;
+use rookery::job::{JobMode, JobType};
+use rookery::lifecycle::ActiveState;
+use rookery::paths::{Scope, SearchPath};
+use rookery::runner::{Runner, RunnerConfig};
+use rookery::specifier::SpecContext;
+use rookery::track::become_subreaper;
+use rookery::{Loader, UnitName};
+
+/// One runner at a time: the subreaper setting is shared and the tests wait on real clocks.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn n(s: &str) -> UnitName {
+    UnitName::parse(s).unwrap()
+}
+
+// ---- The service side.
+
+/// Plays a service when the manager runs this binary for one; see the module documentation.
+#[test]
+fn helper_process() {
+    let Some(dir) = std::env::var_os("ROOKERY_NOTIFY_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let script = std::env::args().next_back().unwrap_or_default();
+    let mut last: Option<Child> = None;
+    for step in script.split(';').filter(|s| !s.is_empty()) {
+        let mut fields = step.splitn(3, ':');
+        let op = fields.next().unwrap_or_default();
+        let a = fields.next().unwrap_or_default();
+        let b = fields.next().unwrap_or_default();
+        let child_pid = last.as_ref().map_or(0, Child::id);
+        let message = |m: &str| {
+            m.replace('|', "\n")
+                .replace("NOW", &monotonic_usec().to_string())
+                .replace("CHILD", &child_pid.to_string())
+        };
+        match op {
+            "send" => send(&message(a), None),
+            "sendfd" => send(&message(a), Some(&File::open(dir.join(b)).unwrap())),
+            "child" => {
+                let mut child = spawn_helper(&dir, &format!("send:{a};sleep:300"));
+                assert!(child.wait().unwrap().success());
+            }
+            "daemon" => last = Some(spawn_helper(&dir, &format!("wait:stop-{a}"))),
+            "wait" => wait_for(&dir.join(a)),
+            "touch" => std::fs::write(dir.join(a), "").unwrap(),
+            "sleep" => std::thread::sleep(Duration::from_millis(a.parse().unwrap())),
+            "exit" => std::process::exit(a.parse().unwrap()),
+            "pid" => std::fs::write(dir.join(a), child_pid.to_string()).unwrap(),
+            "self" => std::fs::write(dir.join(a), std::process::id().to_string()).unwrap(),
+            "env" => {
+                let value = std::env::var(a).unwrap_or_else(|_| "unset".into());
+                std::fs::write(dir.join(b), value).unwrap();
+            }
+            "readfd" => {
+                let fd: i32 = a.parse().unwrap();
+                // SAFETY: the manager's descriptors were handed down to this process, which
+                // owns them; if there is none the read fails and `unset` is written, and closing it
+                // is not attempted.
+                let mut f = ManuallyDrop::new(File::from(unsafe { OwnedFd::from_raw_fd(fd) }));
+                let mut text = String::new();
+                let got = f.read_to_string(&mut text).map_or("unset".into(), |_| text);
+                std::fs::write(dir.join(b), got).unwrap();
+            }
+            other => panic!("unknown step {other:?}"),
+        }
+    }
+}
+
+fn spawn_helper(dir: &Path, script: &str) -> Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "helper_process", "--nocapture", script])
+        .env("ROOKERY_NOTIFY_DIR", dir)
+        .spawn()
+        .unwrap()
+}
+
+fn wait_for(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !path.exists() {
+        if Instant::now() > deadline {
+            eprintln!("helper: gave up waiting for {}", path.display());
+            std::process::exit(99);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn monotonic_usec() -> u64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    u64::try_from(t.tv_sec).unwrap() * 1_000_000 + u64::try_from(t.tv_nsec).unwrap() / 1000
+}
+
+/// `sd_notify(3)`: one datagram to `$NOTIFY_SOCKET`, with a descriptor if given.
+fn send(message: &str, fd: Option<&File>) {
+    use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+    let socket = UnixDatagram::unbound().unwrap();
+    socket
+        .connect(std::env::var("NOTIFY_SOCKET").expect("no $NOTIFY_SOCKET"))
+        .unwrap();
+    let Some(fd) = fd else {
+        socket.send(message.as_bytes()).unwrap();
+        return;
+    };
+    let fds = [fd.as_fd()];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
+    sendmsg(
+        &socket,
+        &[IoSlice::new(message.as_bytes())],
+        &mut control,
+        SendFlags::empty(),
+    )
+    .unwrap();
+}
+
+// ---- The manager side.
+
+/// A runner over one service, and what the test saw it do.
+struct Rig {
+    runner: Runner,
+    dir: PathBuf,
+    unit: UnitName,
+    /// The unit's active states in the order it entered them.
+    seen: Vec<ActiveState>,
+    finished: Vec<(JobType, JobResult)>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        // Through the tracker, which signals a pid only while it is still the process it tracked.
+        for pid in self.runner.tracker().pids(&self.unit) {
+            let _ = self.runner.tracker().signal_pid(pid, 9);
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The command line that makes this binary play a service running `script`.
+fn helper(script: &str) -> String {
+    let exe = std::env::current_exe().unwrap();
+    format!(
+        "\"{}\" --exact helper_process --nocapture \"{script}\"",
+        exe.display()
+    )
+}
+
+impl Rig {
+    /// `name` with `[Service]` section `service`; `Environment=` for the helper is added.
+    fn new(test: &str, name: &str, service: &str) -> Rig {
+        become_subreaper().unwrap();
+        // Short enough for a socket path wherever the temporary directory is.
+        let dir = std::env::temp_dir().join(format!("rk-notify-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("units")).unwrap();
+        let body = format!(
+            "[Unit]\nDefaultDependencies=no\n[Service]\nEnvironment=ROOKERY_NOTIFY_DIR={}\nStandardOutput=null\n{service}",
+            dir.display()
+        );
+        std::fs::write(dir.join("units").join(name), body).unwrap();
+        let loader = Loader::new(SearchPath::from_dirs([dir.join("units")]));
+        let graph = DependencyGraph::load(&loader, &n(name), Scope::System);
+        let config = RunnerConfig {
+            scope: Scope::System,
+            // The helper needs no tools, so no `$PATH` of Android's is needed either.
+            manager_environment: Vec::new(),
+            process_environment: Vec::new(),
+            home: None,
+            shell: None,
+            notify_socket: Some(dir.join("notify")),
+            host: Host::default(),
+            facts: SpecContext::for_unit(n(name), Scope::System),
+        };
+        Rig {
+            runner: Runner::new(graph, config).unwrap(),
+            dir,
+            unit: n(name),
+            seen: vec![Inactive],
+            finished: Vec::new(),
+        }
+    }
+
+    fn request(&mut self, ty: JobType) {
+        self.runner
+            .request(&self.unit, ty, JobMode::Replace)
+            .unwrap();
+        self.watch();
+    }
+
+    fn state(&self) -> ActiveState {
+        self.runner.executor().active_state(&self.unit)
+    }
+
+    fn status(&self) -> Option<String> {
+        self.service().status().map(str::to_string)
+    }
+
+    fn service(&self) -> &rookery::lifecycle::Service {
+        self.runner.executor().service(&self.unit).unwrap()
+    }
+
+    fn watch(&mut self) {
+        let state = self.state();
+        if self.seen.last() != Some(&state) {
+            self.seen.push(state);
+        }
+        for (job, result) in self.runner.take_finished() {
+            self.finished.push((job.ty, result));
+        }
+    }
+
+    /// Steps the runner until `done`, or ten seconds pass.
+    fn until(&mut self, what: &str, done: impl Fn(&Rig) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(self) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {:?} {:?} {:?}",
+                self.seen,
+                self.status(),
+                self.runner.take_log()
+            );
+            self.runner.step(Duration::from_millis(20));
+            self.watch();
+        }
+    }
+
+    /// Steps the runner for `d`, to let what is in flight arrive.
+    fn settle(&mut self, d: Duration) {
+        let end = Instant::now() + d;
+        while Instant::now() < end {
+            self.runner.step(Duration::from_millis(20));
+            self.watch();
+        }
+    }
+
+    fn marker(&self, name: &str) -> bool {
+        self.dir.join(name).exists()
+    }
+
+    /// Lets the service's script go on past `wait:name`.
+    fn gate(&self, name: &str) {
+        std::fs::write(self.dir.join(name), "").unwrap();
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.dir.join(name)).unwrap()
+    }
+}
+
+use ActiveState::{Activating, Active, Inactive, Reloading};
+
+#[test]
+fn a_notify_service_goes_activating_active_reloading_active_and_records_its_status() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let main = "send:STATUS=booting;wait:go-ready;send:READY=1|STATUS=serving;\
+        wait:reload-requested;send:RELOADING=1|MONOTONIC_USEC=NOW|STATUS=reloading;\
+        wait:go-reloaded;send:READY=1|STATUS=reloaded;\
+        wait:go-self;send:RELOADING=1|MONOTONIC_USEC=NOW|STATUS=on-its-own;\
+        wait:go-self-done;send:READY=1|STATUS=done;wait:go-exit;exit:0";
+    let mut rig = Rig::new(
+        "states",
+        "svc.service",
+        &format!(
+            "Type=notify-reload\nReloadSignal=SIGCONT\nTimeoutStartSec=10\nExecStart={}\nExecReload={}\n",
+            helper(main),
+            helper("touch:reload-requested"),
+        ),
+    );
+    rig.request(JobType::Start);
+
+    // Not ready yet: the start job waits, and the status is already there.
+    rig.until("STATUS= before READY=1", |r| {
+        r.status().as_deref() == Some("booting")
+    });
+    assert_eq!(rig.state(), Activating);
+    assert!(rig.finished.is_empty(), "{:?}", rig.finished);
+    assert!(rig.service().main_pid().is_some());
+
+    rig.gate("go-ready");
+    rig.until("READY=1", |r| r.state() == Active);
+    assert_eq!(rig.finished, [(JobType::Start, JobResult::Done)]);
+    assert_eq!(rig.status().as_deref(), Some("serving"));
+
+    // A reload job: ExecReload=, the signal, then the service announces it and is done at READY=1.
+    rig.request(JobType::Reload);
+    rig.until("RELOADING=1", |r| {
+        r.state() == Reloading && r.status().as_deref() == Some("reloading")
+    });
+    assert!(rig.marker("reload-requested"));
+    assert_eq!(rig.finished.len(), 1, "the reload job is still running");
+    rig.gate("go-reloaded");
+    rig.until("READY=1 after the reload", |r| r.state() == Active);
+    assert_eq!(rig.status().as_deref(), Some("reloaded"));
+    assert_eq!(rig.finished[1], (JobType::Reload, JobResult::Done));
+
+    // The service reloads on its own: no job, and the same states.
+    rig.gate("go-self");
+    rig.until("a reload of its own", |r| r.state() == Reloading);
+    assert_eq!(rig.finished.len(), 2);
+    rig.gate("go-self-done");
+    rig.until("READY=1 after it", |r| {
+        r.state() == Active && r.status().as_deref() == Some("done")
+    });
+
+    rig.gate("go-exit");
+    rig.until("the exit", |r| r.state() == Inactive);
+    assert_eq!(
+        rig.seen,
+        [Inactive, Activating, Active, Reloading, Active, Reloading, Active, Inactive]
+    );
+}
+
+#[test]
+fn a_new_main_pid_is_honoured_and_the_old_ones_exit_does_not_end_the_service() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // The daemon-in-waiting forks the real service and hands over, as a classic launcher does.
+    let main =
+        "self:launcher-pid;daemon:d;pid:daemon-pid;send:MAINPID=CHILD|READY=1|STATUS=handed-over;\
+        wait:go-exit-launcher;exit:0";
+    let mut rig = Rig::new(
+        "mainpid",
+        "svc.service",
+        &format!("Type=notify\nExecStart={}\n", helper(main)),
+    );
+    rig.request(JobType::Start);
+    rig.until("the start job", |r| !r.finished.is_empty());
+    assert_eq!(rig.finished, [(JobType::Start, JobResult::Done)]);
+    let daemon: u32 = rig.read("daemon-pid").parse().unwrap();
+    let launcher: u32 = rig.read("launcher-pid").parse().unwrap();
+    assert_eq!(rig.service().main_pid(), Some(daemon));
+    assert_ne!(launcher, daemon);
+
+    // The launcher exits cleanly: the service runs on, under the new main pid.
+    rig.gate("go-exit-launcher");
+    rig.until("the launcher's exit", |r| {
+        !r.runner.tracker().pids(&r.unit).contains(&launcher)
+    });
+    rig.settle(Duration::from_millis(300));
+    assert_eq!(rig.state(), Active);
+    assert_eq!(rig.service().main_pid(), Some(daemon));
+
+    // The new main pid ending ends the service.
+    rig.gate("stop-d");
+    rig.until("the daemon's exit", |r| r.state() == Inactive);
+    assert_eq!(rig.service().result().as_str(), "success");
+}
+
+#[test]
+fn extend_timeout_usec_keeps_a_slow_start_alive_and_its_absence_times_out() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slow = Rig::new(
+        "extend",
+        "slow.service",
+        &format!(
+            "Type=notify\nTimeoutStartSec=1s\nExecStart={}\n",
+            helper("send:EXTEND_TIMEOUT_USEC=5000000|STATUS=extending;wait:go;send:READY=1;wait:go-exit;exit:0")
+        ),
+    );
+    slow.request(JobType::Start);
+    slow.until("the extension", |r| {
+        r.status().as_deref() == Some("extending")
+    });
+    // Well past TimeoutStartSec=: still starting.
+    slow.settle(Duration::from_millis(1600));
+    assert_eq!(slow.state(), Activating);
+    assert!(slow.finished.is_empty(), "{:?}", slow.finished);
+    slow.gate("go");
+    slow.until("READY=1", |r| r.state() == Active);
+    assert_eq!(slow.finished, [(JobType::Start, JobResult::Done)]);
+    drop(slow);
+
+    // Without the extension the same service times out.
+    let mut plain = Rig::new(
+        "noextend",
+        "plain.service",
+        &format!(
+            "Type=notify\nTimeoutStartSec=500ms\nExecStart={}\n",
+            helper("send:STATUS=slow;wait:go;send:READY=1")
+        ),
+    );
+    plain.request(JobType::Start);
+    plain.until("the timeout", |r| !r.finished.is_empty());
+    assert_eq!(plain.finished, [(JobType::Start, JobResult::Failed)]);
+    assert_eq!(plain.service().result().as_str(), "timeout");
+}
+
+/// Who may notify under `NotifyAccess=access`: the main process, a process the main one started, a
+/// control process (`ExecStartPost=`) and one that belongs to no unit (this test).
+fn credentials(access: &str) {
+    let main = "child:STATUS=from-child|MAINPID=1;touch:child-done;wait:go-main;\
+        send:STATUS=from-main;send:READY=1;wait:go-exit;exit:0";
+    let post = "send:STATUS=from-control;sleep:300";
+    let mut rig = Rig::new(
+        &format!("cred-{access}"),
+        "svc.service",
+        &format!(
+            "Type=notify\nNotifyAccess={access}\nExecStart={}\nExecStartPost={}\n",
+            helper(main),
+            helper(post)
+        ),
+    );
+    let from_child = (access == "all").then(|| "from-child".to_string());
+    rig.request(JobType::Start);
+    rig.until("the child's message", |r| r.marker("child-done"));
+    rig.settle(Duration::from_millis(200));
+    assert_eq!(rig.status(), from_child, "NotifyAccess={access}: child");
+    // `MAINPID=1` from the child is not taken, whatever its message did otherwise.
+    assert_ne!(rig.service().main_pid(), Some(1));
+
+    // This process is no unit's: neither its status nor its READY=1 counts.
+    let socket = UnixDatagram::unbound().unwrap();
+    socket
+        .send_to(b"STATUS=outsider\nREADY=1", rig.dir.join("notify"))
+        .unwrap();
+    rig.settle(Duration::from_millis(200));
+    assert_eq!(rig.status(), from_child, "NotifyAccess={access}: outsider");
+    assert_eq!(rig.state(), Activating);
+    let log = rig.runner.take_log();
+    assert!(
+        log.iter().any(|l| l.contains("belongs to no unit")),
+        "{log:?}"
+    );
+
+    rig.gate("go-main");
+    rig.until("the start job", |r| !r.finished.is_empty());
+    assert_eq!(rig.finished, [(JobType::Start, JobResult::Done)]);
+    let expected = if access == "main" {
+        "from-main"
+    } else {
+        "from-control"
+    };
+    assert_eq!(
+        rig.status().as_deref(),
+        Some(expected),
+        "NotifyAccess={access}"
+    );
+    rig.gate("go-exit");
+    rig.until("the exit", |r| r.state() == Inactive);
+}
+
+#[test]
+fn notify_access_decides_whose_messages_count() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for access in ["main", "exec", "all"] {
+        credentials(access);
+    }
+}
+
+#[test]
+fn notify_access_none_gets_no_socket_and_main_gets_one() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Type=simple defaults to NotifyAccess=none: no $NOTIFY_SOCKET.
+    let mut none = Rig::new(
+        "none",
+        "svc.service",
+        &format!(
+            "ExecStart={}\n",
+            helper("env:NOTIFY_SOCKET:socket;touch:up;wait:go-exit;exit:0")
+        ),
+    );
+    none.request(JobType::Start);
+    none.until("the service", |r| r.marker("up"));
+    assert_eq!(none.read("socket"), "unset");
+    drop(none);
+
+    // NotifyAccess=main on it: the socket, and its STATUS= is recorded though the type is simple.
+    let mut main = Rig::new(
+        "simple-main",
+        "svc.service",
+        &format!(
+            "NotifyAccess=main\nExecStart={}\n",
+            helper("env:NOTIFY_SOCKET:socket;send:STATUS=hello;touch:up;wait:go-exit;exit:0")
+        ),
+    );
+    main.request(JobType::Start);
+    main.until("the service", |r| r.marker("up"));
+    main.until("its status", |r| r.status().as_deref() == Some("hello"));
+    assert_eq!(
+        main.read("socket"),
+        main.dir.join("notify").display().to_string()
+    );
+    assert_eq!(main.state(), Active);
+}
+
+/// `FDSTORE=1`: systemd keeps the descriptor in the unit's store
+/// while `FileDescriptorStoreMax=` allows, and hands it to the next start as `$LISTEN_FDS`.
+#[test]
+#[ignore = "rookery#54"]
+fn a_stored_descriptor_comes_back_on_the_next_start() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let script = "env:LISTEN_FDS:listen-fds;readfd:3:fd3;sendfd:FDSTORE=1|FDNAME=stash:payload;\
+        send:READY=1;wait:go-exit;exit:0";
+    let mut rig = Rig::new(
+        "fdstore",
+        "svc.service",
+        &format!(
+            "Type=notify\nFileDescriptorStoreMax=4\nExecStart={}\n",
+            helper(script)
+        ),
+    );
+    std::fs::write(rig.dir.join("payload"), "kept").unwrap();
+    rig.request(JobType::Start);
+    rig.until("the first start", |r| r.state() == Active);
+    assert_eq!(rig.read("listen-fds"), "unset");
+    rig.settle(Duration::from_millis(200));
+
+    // A restart keeps the store (FileDescriptorStorePreserve=restart).
+    rig.finished.clear();
+    rig.request(JobType::Restart);
+    rig.until("the restart", |r| !r.finished.is_empty());
+    assert_eq!(rig.read("listen-fds"), "1");
+    assert_eq!(rig.read("fd3"), "kept");
+}
