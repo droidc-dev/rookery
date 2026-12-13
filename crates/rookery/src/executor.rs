@@ -4183,6 +4183,36 @@ mod tests {
         assert_eq!(t.state("a.service"), "active");
     }
 
+    /// `Upholds=` acts "as long as this unit is up": a holder still activating starts nothing; it
+    /// does once it is active.
+    #[test]
+    fn upholds_waits_for_the_holder_to_be_active() {
+        // A condition keeps u.target down, so each start of it shows in the log.
+        let mut t = units(&[
+            (
+                "h.service",
+                "Upholds=u.target\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/h\n",
+            ),
+            ("u.target", "ConditionPathExists=/nonexistent\n"),
+        ]);
+        let mut effects = t.request("h.service", JobType::Start);
+        effects.extend(t.spawned("h.service", Role::Main, 10));
+        assert_eq!(
+            logs(&effects),
+            ["u.target: skipped, ConditionPathExists=/nonexistent not met"]
+        );
+        assert_eq!(t.state("h.service"), "activating");
+        let effects = t.exit("h.service", 10, 0);
+        assert_eq!(
+            logs(&effects),
+            [
+                "u.target: starting: h.service upholds it (Upholds=)",
+                "u.target: skipped, ConditionPathExists=/nonexistent not met"
+            ]
+        );
+        assert_eq!(t.state("h.service"), "active");
+    }
+
     /// A unit without `StopWhenUnneeded=yes` stays when nothing needs it any more.
     #[test]
     fn only_units_that_ask_are_stopped_when_unneeded() {
