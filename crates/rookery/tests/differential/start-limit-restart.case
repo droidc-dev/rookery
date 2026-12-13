@@ -1,6 +1,8 @@
 # StartLimitBurst=2 with restart jobs and automatic restarts, which keep a service loaded, so
 # its starts count even though every run ends cleanly. up.service is restarted while active;
-# loop.service restarts on its own after each clean exit.
+# loop.service restarts on its own after each clean exit. Then up.service, failed, is restarted:
+# a restart of a unit that is down is a start job (#44), refused by the limit until reset-failed.
+# Last, a manual start of loop.service the limit refuses leaves NRestarts (#45).
 --- up.service
 [Unit]
 DefaultDependencies=no
@@ -30,4 +32,14 @@ settle
 checkpoint
 start loop.service
 sleep 2000
+checkpoint
+restart up.service
+settle
+checkpoint
+reset-failed up.service
+restart up.service
+settle
+checkpoint
+start loop.service
+settle
 checkpoint

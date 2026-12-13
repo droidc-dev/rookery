@@ -1,0 +1,48 @@
+checkpoint 1
+job active.service start done
+job holder.target start done
+order 1 active.service run 1
+order 2 active.service run 2
+order 3 active.service run 3
+state active.service active running success 2
+state holder.target active active
+state restarted.service inactive dead success 0
+state stopped.service inactive dead success 0
+checkpoint 2
+state active.service active running success 2
+state holder.target active active
+state restarted.service inactive dead success 0
+state stopped.service inactive dead success 0
+checkpoint 3
+job restarted.service start done
+order 4 restarted.service run 1
+order 5 restarted.service run 2
+order 6 restarted.service run 3
+state active.service active running success 2
+state holder.target active active
+state restarted.service active running success 2
+state stopped.service inactive dead success 0
+checkpoint 4
+job restarted.service restart done
+order 7 restarted.service run 4
+state active.service active running success 2
+state holder.target active active
+state restarted.service active running success 0
+state stopped.service inactive dead success 0
+checkpoint 5
+job stopped.service start done
+job stopped.service stop done
+order 8 stopped.service run 1
+order 9 stopped.service run 2
+order 10 stopped.service run 3
+state active.service active running success 2
+state holder.target active active
+state restarted.service active running success 0
+state stopped.service inactive dead success 2
+checkpoint 6
+job stopped.service start done
+order 11 stopped.service run 4
+state active.service active running success 2
+state holder.target active active
+state restarted.service active running success 0
+state stopped.service active running success 0

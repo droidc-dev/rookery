@@ -13,3 +13,16 @@ order 3 loop.service run
 order 4 loop.service run
 state loop.service failed failed start-limit-hit 2
 state up.service failed failed start-limit-hit 0
+checkpoint 3
+job up.service start failed
+state loop.service failed failed start-limit-hit 2
+state up.service failed failed start-limit-hit 0
+checkpoint 4
+job up.service start done
+order 5 up.service run
+state loop.service failed failed start-limit-hit 2
+state up.service active running success 0
+checkpoint 5
+job loop.service start failed
+state loop.service failed failed start-limit-hit 2
+state up.service active running success 0

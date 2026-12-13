@@ -1,0 +1,34 @@
+# A restart of a service with nothing to run on start (Type=oneshot, RemainAfterExit=yes, only
+# ExecStop=), so it is up again as soon as its stop is done (#36): its OnSuccess= unit runs for the
+# pass through inactive, and binder.service, bound to it, is restarted with it, not stopped.
+--- instant.service
+[Unit]
+DefaultDependencies=no
+OnSuccess=hook.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStop=/bin/sh -c 'echo "%n stop" >> @LOG@'
+--- binder.service
+[Unit]
+DefaultDependencies=no
+BindsTo=instant.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sleep 300
+--- hook.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- script
+start binder.service
+settle
+checkpoint
+restart instant.service
+settle
+checkpoint

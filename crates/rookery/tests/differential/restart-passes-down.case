@@ -1,0 +1,88 @@
+# A manual restart's stop half passes through inactive or failed (#36): daemon.service's stop
+# fails (ExecStop=/bin/false), so the restart enters failed; t.target is restarted while active;
+# plain.service, which bound.service is bound to, is restarted; selfstop.service stops on its own
+# while a start job waits for it. The sleeps before log lines keep them after the hooks'.
+--- daemon.service
+[Unit]
+DefaultDependencies=no
+OnFailure=failhook.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'sleep 0.2; echo "%n start" >> @LOG@'
+ExecStart=/bin/sleep 300
+ExecStop=/bin/false
+--- failhook.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- t.target
+[Unit]
+DefaultDependencies=no
+OnSuccess=okhook.service
+--- okhook.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- plain.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'echo "%n start" >> @LOG@'
+ExecStart=/bin/sleep 300
+--- bound.service
+[Unit]
+DefaultDependencies=no
+BindsTo=plain.service
+After=plain.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'echo "%n start" >> @LOG@'
+ExecStart=/bin/sleep 300
+--- selfstop.service
+[Unit]
+DefaultDependencies=no
+OnSuccess=selfhook.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sh -c 'sleep 0.2; echo "%n run" >> @LOG@; sleep 0.3'
+ExecStopPost=/bin/sleep 1
+--- selfhook.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- script
+start daemon.service
+settle
+checkpoint
+restart daemon.service
+settle
+checkpoint
+start t.target
+settle
+restart t.target
+settle
+checkpoint
+start bound.service
+settle
+restart plain.service
+settle
+checkpoint
+start selfstop.service
+sleep 1000
+start selfstop.service
+sleep 3000
+checkpoint

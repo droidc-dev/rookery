@@ -5,6 +5,10 @@
 # `-` is a line only systemd's trace has, `+` one only rookery's has. An entry that no longer
 # matches a difference fails the test, so fixing a divergence means removing its entry.
 
+# systemd journals no result for a job that finds its unit already in the state it asks for
+# (job_finish_and_invalidate() with already set), and the harness reads systemd's jobs from the journal.
+nrestarts 2 + job active.service start done # by design: not journaled by systemd
+
 # BindsTo= on a unit a condition skipped (#38).
 bindsto-condition 1 + job bound-after.service start canceled # #38
 bindsto-condition 1 + job bound-after.service stop done # #38
@@ -13,14 +17,6 @@ bindsto-condition 1 - job bound-after.service start dependency # #38
 bindsto-condition 2 + state bound-unordered.service active running success 0 # #38
 bindsto-condition 2 - job bound-unordered.service stop done # #38
 bindsto-condition 2 - state bound-unordered.service inactive dead success 0 # #38
-
-# A manual restart doesn't start the OnSuccess= units (#36).
-onsuccess-restart 2 + order 2 daemon.service start # #36
-onsuccess-restart 2 - job hook.service start done # #36
-onsuccess-restart 2 - order 2 hook.service run # #36
-onsuccess-restart 2 - order 3 daemon.service start # #36
-onsuccess-restart 3 + order 3 hook.service run # #36
-onsuccess-restart 3 - order 4 hook.service run # #36
 
 # A running start job whose unordered requirement fails ends done, not dependency (#39).
 requires-failed 1 + job needs-unordered.service start done # #39

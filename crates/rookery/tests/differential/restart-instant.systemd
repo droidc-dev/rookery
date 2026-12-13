@@ -1,0 +1,15 @@
+checkpoint 1
+job binder.service start done
+job instant.service start done
+state binder.service active running success 0
+state hook.service inactive dead success 0
+state instant.service active exited success 0
+checkpoint 2
+job binder.service restart done
+job hook.service start done
+job instant.service restart done
+order 1 instant.service stop
+order 2 hook.service run
+state binder.service active running success 0
+state hook.service inactive dead success 0
+state instant.service active exited success 0
