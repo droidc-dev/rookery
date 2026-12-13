@@ -67,7 +67,12 @@ const JOB_DEADLINE: Duration = Duration::from_secs(30);
 const DEFAULT_IMAGE: &str = "localhost/rookery-differential-systemd";
 
 fn cases_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/differential")
+    // The Android job runs this binary on a device, where the build machine's manifest directory
+    // doesn't exist, and copies the cases there.
+    match std::env::var_os("ROOKERY_DIFF_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/differential"),
+    }
 }
 
 #[derive(Clone, Debug)]
