@@ -1,0 +1,112 @@
+# More on what is bound to, or requires, a unit a condition skipped (#38), next to
+# bindsto-condition.case. A unit bound to one that is down is stopped once it is active with no
+# job, ordered or not: here when it comes up after the skip (bound-slow), but when the skip comes
+# after it is up (bound-late, whose unit is skipped only once slow.service is done) it isn't. With
+# After= a target fails like a service, and a unit's own condition is checked first (bound-cond).
+# Requires= is content with a skipped unit, ordered or not, and Requisite= on one fails.
+--- skip.service
+[Unit]
+DefaultDependencies=no
+ConditionPathExists=/nonexistent/rookery-differential
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- slow.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.5; echo "%n start" >> @LOG@'
+--- late-skip.service
+[Unit]
+DefaultDependencies=no
+Wants=slow.service
+After=slow.service
+ConditionPathExists=/nonexistent/rookery-differential
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- bound-late.service
+[Unit]
+DefaultDependencies=no
+BindsTo=late-skip.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sleep 300
+--- bound-slow.service
+[Unit]
+DefaultDependencies=no
+BindsTo=skip.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 0.5; echo "%n start" >> @LOG@'
+--- bound-after.target
+[Unit]
+DefaultDependencies=no
+BindsTo=skip.service
+After=skip.service
+--- bound-cond.service
+[Unit]
+DefaultDependencies=no
+BindsTo=skip.service
+After=skip.service
+ConditionPathExists=/nonexistent/rookery-differential
+
+[Service]
+Type=simple
+ExecStart=/bin/sleep 300
+--- req-after.service
+[Unit]
+DefaultDependencies=no
+Requires=skip.service
+After=skip.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sleep 300
+--- req-unordered.service
+[Unit]
+DefaultDependencies=no
+Requires=skip.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sleep 300
+--- requisite-after.service
+[Unit]
+DefaultDependencies=no
+Requisite=skip.service
+After=skip.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'echo "%n start" >> @LOG@'
+ExecStart=/bin/sleep 300
+--- script
+start bound-late.service
+settle
+checkpoint
+start bound-slow.service
+settle
+checkpoint
+start bound-after.target
+settle
+start bound-cond.service
+settle
+checkpoint
+start req-after.service
+settle
+start req-unordered.service
+settle
+start requisite-after.service
+settle
+checkpoint

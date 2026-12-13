@@ -35,6 +35,9 @@
 //!   and so on down the chain (`systemd.unit(5)`, `Requires=`). Without the ordering they run.
 //! - A failed `Condition*=` finishes a start as done with the unit left inactive; a failed
 //!   `Assert*=` fails it. Conditions are checked on services, targets and slices.
+//! - After them, a start of a unit that isn't up ends with `dependency`, before it runs anything,
+//!   when a unit it is bound to (`BindsTo=`) and ordered after isn't active or reloading: one a
+//!   condition skipped, say (systemd's `unit_verify_deps()`; `Requires=` has no such check).
 //! - A unit's `$INVOCATION_ID` is new each time it starts: [`Effect::NewInvocation`] comes before
 //!   the first spawn of each activation, automatic restarts included.
 //!
@@ -68,10 +71,12 @@
 //! refuse them:
 //!
 //! - `BindsTo=`: when a unit goes down (`inactive` or `failed`) with no start queued, the units
-//!   bound to it that are up or coming up are stopped. A unit bound to one it is also ordered
-//!   after is stopped when it comes up while that one is down with no start queued, as after a
-//!   start skipped by a condition; types the stand-in doesn't run are exempt, as for
-//!   `Requisite=`. `PartOf=`, `Requires=` and stop propagation act only on stop and restart jobs,
+//!   bound to it that are up or coming up are stopped. A unit that comes up to `active` with no
+//!   job while one it is bound to is down with no job is stopped too, ordered or not, as after a
+//!   start skipped by a condition; only its own state change triggers that, not the end of a
+//!   job that leaves the bound unit down (measured in `tests/differential/bindsto-inactive.case`;
+//!   `systemd.unit(5)` only describes the ordered case). Types the stand-in doesn't run are
+//!   exempt, as for `Requisite=`. `PartOf=`, `Requires=` and stop propagation act only on stop and restart jobs,
 //!   which [`crate::job`] plans: a unit that stops on its own takes nothing with it along them.
 //! - `OnFailure=` and `OnSuccess=`: a unit entering `failed` from any state (`inactive` too, when
 //!   the start limit refuses a start), or `inactive` from any state but `failed`, starts the units
@@ -378,6 +383,16 @@ const NEEDS: [DependencyKind; 5] = [
 
 fn is_down(state: ActiveState) -> bool {
     matches!(state, ActiveState::Inactive | ActiveState::Failed)
+}
+
+/// A type the stand-in runs, whose state `BindsTo=` looks at. The others are exempt, as from a
+/// `Requisite=` check: a timer is never started, and a socket, mount or device only counts as
+/// active once something started it.
+fn runs(unit: &UnitName) -> bool {
+    matches!(
+        unit.ty(),
+        UnitType::Service | UnitType::Target | UnitType::Slice
+    )
 }
 
 impl Executor {
@@ -866,6 +881,17 @@ impl Executor {
             self.finish(unit, result, now);
             return;
         }
+        // `BindsTo=` with `After=`: "the unit bound to strictly has to be in active state for this
+        // unit to also be in active state". systemd checks it as the start runs, so a unit bound
+        // to one a condition skipped never runs (tests/differential/bindsto-condition.case).
+        if let Some(bound) = self.bound_inactive(unit) {
+            self.log(format!(
+                "{unit}: dependency failed: bound to {bound} (BindsTo=, After=), which is {}",
+                self.active_state(&bound).as_str()
+            ));
+            self.finish(unit, JobResult::Dependency, now);
+            return;
+        }
         match self.units.get(unit).expect("ensured") {
             Kind::Service(_) => {
                 self.with_service(unit, now, |s| s.start(now));
@@ -1147,25 +1173,15 @@ impl Executor {
                     self.react_with(&u, JobType::Start, JobMode::Fail, why, queued, now);
                 }
             }
-            // `BindsTo=` with `After=`: "the unit bound to strictly has to be in active state for
-            // this unit to also be in active state", including when its start was skipped by a
-            // condition. Types the stand-in doesn't run are exempt, as for `Requisite=`.
-            let bound = self
-                .graph
-                .of(unit, DependencyKind::BindsTo)
-                .map(|d| d.to.clone())
-                .find(|b| {
-                    self.ordered_after(unit, b)
-                        && is_down(self.active_state(b))
-                        && !self.coming_up(b)
-                        && matches!(
-                            b.ty(),
-                            UnitType::Service | UnitType::Target | UnitType::Slice
-                        )
-                });
-            if let Some(bound) = bound.filter(|_| !self.stopping(unit)) {
+            // `BindsTo=`, ordered or not: a unit that comes up to `active` (not just `activating`)
+            // with no job left, while a unit it is bound to is down with no job, is stopped, as
+            // after a start skipped by a condition. systemd checks this when the binding unit's
+            // state changes (its stop-when-bound queue), not when the bound unit's job ends
+            // without changing its state, so one that came up while the bound unit's start was
+            // still queued stays up (tests/differential/bindsto-inactive.case).
+            if let Some(bound) = self.bound_down(unit) {
                 let why = format!(
-                    "{unit}: stopping: {bound}, which it is bound to (BindsTo=, After=), is {}",
+                    "{unit}: stopping: {bound}, which it is bound to (BindsTo=), is {}",
                     self.active_state(&bound).as_str()
                 );
                 self.react_with(unit, JobType::Stop, JobMode::Replace, why, queued, now);
@@ -1306,6 +1322,32 @@ impl Executor {
         self.jobs
             .get(unit)
             .is_some_and(|j| j.ty.may_start() || j.then.as_ref().is_some_and(|t| t.ty.may_start()))
+    }
+
+    /// A unit `unit` is bound to (`BindsTo=`) that is down with no job, if `unit` is `active` with
+    /// no job: what stops it (systemd's `unit_is_bound_by_inactive()`).
+    fn bound_down(&self, unit: &UnitName) -> Option<UnitName> {
+        if self.active_state(unit) != ActiveState::Active || self.jobs.contains_key(unit) {
+            return None;
+        }
+        self.graph
+            .of(unit, DependencyKind::BindsTo)
+            .map(|d| d.to.clone())
+            .find(|b| is_down(self.active_state(b)) && !self.jobs.contains_key(b) && runs(b))
+    }
+
+    /// A unit `unit` is bound to (`BindsTo=`) and ordered after that isn't active or reloading,
+    /// when a start of `unit`, which isn't up, runs: the start fails with `dependency` instead
+    /// (systemd's `unit_verify_deps()`), after `Condition*=`/`Assert*=` were checked. A unit of a type
+    /// the stand-in doesn't run isn't checked: its start is skipped anyway.
+    fn bound_inactive(&self, unit: &UnitName) -> Option<UnitName> {
+        if self.is_up(unit) || matches!(self.units.get(unit), Some(Kind::Skipped { .. })) {
+            return None;
+        }
+        self.graph
+            .of(unit, DependencyKind::BindsTo)
+            .map(|d| d.to.clone())
+            .find(|b| self.ordered_after(unit, b) && !self.is_up(b) && runs(b))
     }
 
     /// `unit` is ordered after `other` (`After=` on one side or `Before=` on the other).
@@ -3132,14 +3174,18 @@ mod tests {
         }
     }
 
-    /// `BindsTo=` with `After=`: "the unit bound to strictly has to be in active state for this
-    /// unit to also be in active state", so one "bound to another unit that gets skipped due to an
-    /// unmet condition check ... will be stopped". Without `After=` it isn't, and types the
-    /// stand-in doesn't run don't stop anything, as they don't fail a `Requisite=` check.
+    /// `BindsTo=` on a unit a condition skipped, as systemd 262 does it
+    /// (`tests/differential/bindsto-condition.case`, `bindsto-inactive.case`): a start ordered
+    /// after it fails with `dependency` before it runs, and a unit not ordered after it is stopped
+    /// once it is active. Types the stand-in doesn't run neither fail nor stop anything, as they
+    /// don't fail a `Requisite=` check, and a timer bound to the skipped unit is skipped as ever.
     #[test]
-    fn binds_to_with_after_stops_a_unit_whose_bound_unit_was_skipped() {
+    fn binds_to_a_unit_a_condition_skipped() {
         let mut t = units(&[
-            ("all.target", "Wants=a.target c.target d.target\n"),
+            (
+                "all.target",
+                "Wants=a.target c.target d.target e.target y.timer\n",
+            ),
             (
                 "b.service",
                 "ConditionPathExists=/nonexistent\n[Service]\nExecStart=/bin/b\n",
@@ -3147,20 +3193,37 @@ mod tests {
             ("a.target", "BindsTo=b.service\nAfter=b.service\n"),
             ("c.target", "BindsTo=b.service\n"),
             ("d.target", "BindsTo=x.timer\nAfter=x.timer\n"),
+            ("e.target", "BindsTo=x.timer\n"),
             ("x.timer", ""),
+            ("y.timer", "BindsTo=b.service\nAfter=b.service\n"),
         ]);
         let effects = t.request("all.target", JobType::Start);
-        assert!(
-            logs(&effects).contains(
-                &"a.target: stopping: b.service, which it is bound to (BindsTo=, After=), is inactive"
-            ),
-            "{effects:?}"
-        );
-        assert_eq!(t.state("b.service"), "inactive");
-        assert_eq!(t.state("a.target"), "inactive");
-        assert_eq!(t.state("c.target"), "active");
-        assert_eq!(t.state("d.target"), "active");
-        assert_eq!(t.state("all.target"), "active");
+        let logs = logs(&effects);
+        for line in [
+            "a.target: dependency failed: bound to b.service (BindsTo=, After=), which is inactive",
+            "c.target: stopping: b.service, which it is bound to (BindsTo=), is inactive",
+        ] {
+            assert!(logs.contains(&line), "{line}: {effects:?}");
+        }
+        assert_eq!(logs.iter().filter(|l| l.contains("BindsTo=")).count(), 2);
+        for job in [
+            "a.target start dependency",
+            "c.target start done",
+            "c.target stop done",
+            "y.timer start done",
+        ] {
+            assert!(effects.contains(&job.to_string()), "{job}: {effects:?}");
+        }
+        for (unit, state) in [
+            ("b.service", "inactive"),
+            ("a.target", "inactive"),
+            ("c.target", "inactive"),
+            ("d.target", "active"),
+            ("e.target", "active"),
+            ("all.target", "active"),
+        ] {
+            assert_eq!(t.state(unit), state, "{unit}");
+        }
     }
 
     /// `OnFailure=`: "units that are activated when this unit enters the "failed" state";
@@ -3889,10 +3952,10 @@ mod tests {
         assert_eq!(t.state("a.service"), "active");
     }
 
-    /// `BindsTo=` with `After=` on a service: it is stopped as it comes up, its bound unit having
-    /// been skipped by a condition.
+    /// `BindsTo=` with `After=` on a service whose bound unit a condition skipped: the start ends
+    /// `dependency` and nothing is spawned.
     #[test]
-    fn binds_to_with_after_stops_a_service_as_it_comes_up() {
+    fn binds_to_with_after_fails_a_service_before_it_runs() {
         let mut t = units(&[
             (
                 "b.service",
@@ -3900,20 +3963,147 @@ mod tests {
             ),
             (
                 "a.service",
-                "BindsTo=b.service\nAfter=b.service\n[Service]\nExecStart=/bin/a\n",
+                "BindsTo=b.service\nAfter=b.service\n[Service]\nExecStartPre=/bin/pre\nExecStart=/bin/a\n",
             ),
         ]);
         let effects = t.request("a.service", JobType::Start);
         assert!(
-            logs(&effects).contains(
-                &"a.service: stopping: b.service, which it is bound to (BindsTo=, After=), is inactive"
+            effects.contains(&"a.service start dependency".to_string()),
+            "{effects:?}"
+        );
+        assert!(!effects.iter().any(|e| e.contains("spawn")), "{effects:?}");
+        assert_eq!(t.state("a.service"), "inactive");
+    }
+
+    /// Without `After=`, a service bound to a unit a condition skipped comes up and is stopped
+    /// once it is active: not while it is still activating (its start ends done, not canceled).
+    #[test]
+    fn binds_to_stops_an_unordered_service_once_it_is_active() {
+        let mut t = units(&[
+            (
+                "b.service",
+                "ConditionPathExists=/nonexistent\n[Service]\nExecStart=/bin/b\n",
             ),
+            (
+                "a.service",
+                "BindsTo=b.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/a\n",
+            ),
+        ]);
+        t.request("a.service", JobType::Start);
+        let effects = t.spawned("a.service", Role::Main, 10);
+        assert_eq!(logs(&effects), [] as [&str; 0]);
+        assert_eq!(t.state("a.service"), "activating");
+        let effects = t.exit("a.service", 10, 0);
+        assert_eq!(
+            logs(&effects),
+            ["a.service: stopping: b.service, which it is bound to (BindsTo=), is inactive"]
+        );
+        assert!(
+            effects.contains(&"a.service start done".to_string()),
             "{effects:?}"
         );
         assert!(
-            effects.contains(&"a.service start canceled".to_string()),
+            effects.contains(&"a.service stop done".to_string()),
             "{effects:?}"
         );
+        assert_eq!(t.state("a.service"), "inactive");
+    }
+
+    /// A unit that comes up with a job left (a restart queued behind its start, waiting for a
+    /// unit it is ordered after) isn't stopped for a bound unit that is down: systemd leaves
+    /// units with a job alone. Once the restart has brought it up it is.
+    #[test]
+    fn binds_to_leaves_a_unit_with_a_job_alone() {
+        let mut t = units(&[
+            ("x.service", "[Service]\nExecStart=/bin/x\n"),
+            (
+                "b.service",
+                "ConditionPathExists=/nonexistent\n[Service]\nExecStart=/bin/b\n",
+            ),
+            (
+                "a.service",
+                "BindsTo=b.service\nAfter=x.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/a\n",
+            ),
+        ]);
+        t.request("a.service", JobType::Start);
+        t.spawned("a.service", Role::Main, 10);
+        t.request("x.service", JobType::Start);
+        t.request("a.service", JobType::Restart);
+        let effects = t.exit("a.service", 10, 0);
+        assert!(
+            effects.contains(&"a.service start done".to_string()),
+            "{effects:?}"
+        );
+        assert_eq!(logs(&effects), [] as [&str; 0]);
+        assert_eq!(t.state("a.service"), "active");
+        t.spawned("x.service", Role::Main, 11);
+        t.spawned("a.service", Role::Main, 12);
+        let effects = t.exit("a.service", 12, 0);
+        assert_eq!(
+            logs(&effects),
+            ["a.service: stopping: b.service, which it is bound to (BindsTo=), is inactive"]
+        );
+    }
+
+    /// The check is made when the binding unit changes state, not when the bound unit's job ends:
+    /// a unit that comes up while its bound unit's start still waits stays up when that start is
+    /// then skipped by a condition (`bound-late` in `tests/differential/bindsto-inactive.case`).
+    #[test]
+    fn binds_to_leaves_a_unit_up_when_its_bound_unit_is_skipped_later() {
+        let mut t = units(&[
+            ("x.service", "[Service]\nExecStart=/bin/x\n"),
+            (
+                "b.service",
+                "Wants=x.service\nAfter=x.service\nConditionPathExists=/nonexistent\n[Service]\nExecStart=/bin/b\n",
+            ),
+            (
+                "a.service",
+                "BindsTo=b.service\n[Service]\nExecStart=/bin/a\n",
+            ),
+        ]);
+        t.request("a.service", JobType::Start);
+        let effects = t.spawned("a.service", Role::Main, 10);
+        assert_eq!(logs(&effects), [] as [&str; 0]);
+        assert_eq!(t.state("a.service"), "active");
+        let effects = t.spawned("x.service", Role::Main, 11);
+        assert!(
+            effects.contains(&"b.service start done".to_string()),
+            "{effects:?}"
+        );
+        assert!(
+            !logs(&effects).iter().any(|l| l.contains("stopping")),
+            "{effects:?}"
+        );
+        assert_eq!(t.state("b.service"), "inactive");
+        assert_eq!(t.state("a.service"), "active");
+    }
+
+    /// A start of a unit that is already up is done, even while a unit it is bound to and ordered
+    /// after isn't active (here waiting to restart on its own, which `RestartMode=direct` does
+    /// without going down).
+    #[test]
+    fn binds_to_with_after_lets_a_start_of_a_unit_already_up_succeed() {
+        let mut t = units(&[
+            (
+                "b.service",
+                "[Service]\nRestart=always\nRestartSec=10\nRestartMode=direct\nExecStart=/bin/b\n",
+            ),
+            (
+                "a.service",
+                "BindsTo=b.service\nAfter=b.service\n[Service]\nExecStart=/bin/a\n",
+            ),
+        ]);
+        run_simple(&mut t, "b.service", 10);
+        run_simple(&mut t, "a.service", 11);
+        t.exit("b.service", 10, 1);
+        assert_ne!(t.state("b.service"), "active");
+        assert_eq!(t.state("a.service"), "active");
+        let effects = t.request("a.service", JobType::Start);
+        assert!(
+            effects.contains(&"a.service start done".to_string()),
+            "{effects:?}"
+        );
+        assert_eq!(t.state("a.service"), "active");
     }
 
     /// A unit without `StopWhenUnneeded=yes` stays when nothing needs it any more.
