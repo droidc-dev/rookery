@@ -3,9 +3,10 @@
 //!
 //! Loading follows the relationships that start another unit (`Wants=`, `Requires=`, `BindsTo=`,
 //! `Upholds=` and the `.wants/`, `.requires/`, `.upholds/` directories), so the graph holds what a
-//! start of the root would pull in. Units named by `Requisite=`, `OnFailure=` and `OnSuccess=` are
-//! loaded too, because the job engine has to check or start them, but what they pull in is not
-//! followed. The other relationships (`PartOf=`, `Conflicts=`, reload propagation, `After=`,
+//! start of the root would pull in. Units named by `OnFailure=` and `OnSuccess=` are followed the
+//! same way, because the executor starts them when the declaring unit fails or stops, and plans that
+//! start on this graph. Units named by `Requisite=` are loaded too, because the job engine checks
+//! them, but what they pull in is not followed. The other relationships (`PartOf=`, `Conflicts=`, reload propagation, `After=`,
 //! `Before=`) are recorded without loading their units, as `After=` alone doesn't start anything.
 //!
 //! Every edge names the declaring unit and the canonical name of the other one (after alias
@@ -112,6 +113,12 @@ impl DependencyKind {
                 | DependencyKind::BindsTo
                 | DependencyKind::Upholds
         )
+    }
+
+    /// Whether the other unit's own relationships are read too: those it pulls in, and those the
+    /// executor starts when the declaring unit fails or stops.
+    fn walks_target(self) -> bool {
+        self.pulls_in() || matches!(self, DependencyKind::OnFailure | DependencyKind::OnSuccess)
     }
 
     /// Whether the other unit is loaded with the graph: those it pulls in, plus the ones the job
@@ -366,7 +373,7 @@ impl<'a> GraphBuilder<'a> {
         if implicit && to == from.id {
             return;
         }
-        if kind.pulls_in() && self.walked.insert(to.clone()) {
+        if kind.walks_target() && self.walked.insert(to.clone()) {
             self.queue.push_back(to.clone());
         }
         self.dependencies.insert(Dependency {
@@ -541,33 +548,71 @@ mod tests {
         let (t, l) = setup();
         t.write(
             "units/top.target",
-            "[Unit]\nDefaultDependencies=no\nRequisite=r.service\nOnFailure=f.service\nOnSuccess=s.service\nPartOf=p.service\nConflicts=c.service\nPropagatesReloadTo=pr.service\nReloadPropagatedFrom=rp.service\nPropagatesStopTo=ps.service\nStopPropagatedFrom=sp.service\n",
+            "[Unit]\nDefaultDependencies=no\nRequisite=r.service\nPartOf=p.service\nConflicts=c.service\nPropagatesReloadTo=pr.service\nReloadPropagatedFrom=rp.service\nPropagatesStopTo=ps.service\nStopPropagatedFrom=sp.service\n",
         );
-        for u in ["r", "f", "s", "p", "c"] {
+        for u in ["r", "p", "c"] {
             t.write(
                 &format!("units/{u}.service"),
                 "[Unit]\nWants=not-followed.service\n",
             );
         }
         let g = load(&l, "top.target");
-        assert_eq!(
-            loaded(&g),
-            ["f.service", "r.service", "s.service", "top.target"]
-        );
+        assert_eq!(loaded(&g), ["r.service", "top.target"]);
         assert_eq!(
             explicit(&g),
             [
                 "top.target Requisite r.service",
                 "top.target PartOf p.service",
                 "top.target Conflicts c.service",
-                "top.target OnFailure f.service",
-                "top.target OnSuccess s.service",
                 "top.target PropagatesReloadTo pr.service",
                 "top.target ReloadPropagatedFrom rp.service",
                 "top.target PropagatesStopTo ps.service",
                 "top.target StopPropagatedFrom sp.service",
             ]
         );
+    }
+
+    /// `systemd.unit(5)`: `OnFailure=`/`OnSuccess=` units "are activated when this unit enters the
+    /// "failed"/"inactive" state", so the executor plans their start on this graph: what they pull
+    /// in, and their default dependencies, are loaded with them.
+    #[test]
+    fn follows_the_units_on_failure_and_on_success_start() {
+        let (t, l) = setup();
+        t.write(
+            "units/top.target",
+            "[Unit]\nDefaultDependencies=no\nOnFailure=f.service\nOnSuccess=s.service\n",
+        );
+        t.write(
+            "units/f.service",
+            "[Unit]\nDefaultDependencies=no\nRequires=f-dep.service\n",
+        );
+        t.write("units/s.service", "[Unit]\nWants=s-dep.service\n");
+        let g = load(&l, "top.target");
+        assert_eq!(
+            loaded(&g),
+            [
+                "f.service",
+                "f-dep.service",
+                "s.service",
+                "s-dep.service",
+                "sysinit.target",
+                "top.target"
+            ]
+        );
+        assert_eq!(
+            explicit(&g),
+            [
+                "f.service Requires f-dep.service",
+                "s.service Wants s-dep.service",
+                "top.target OnFailure f.service",
+                "top.target OnSuccess s.service",
+            ]
+        );
+        assert!(g.has(
+            &n("s.service"),
+            DependencyKind::Requires,
+            &n("sysinit.target")
+        ));
     }
 
     #[test]

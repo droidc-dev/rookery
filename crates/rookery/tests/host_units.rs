@@ -197,7 +197,9 @@ fn systemd_show<'a>(
 /// The other differential check: the dependencies of everything `default.target` reaches. Every
 /// edge Rookery records, declared or default, systemd has too, on the same unit. systemd also lists
 /// the mirrored side of `Before=`/`After=` and `Conflicts=`, and implicit dependencies of unit types
-/// Rookery doesn't model yet, so only this direction is checked. Units systemd hasn't reloaded since
+/// Rookery doesn't model yet, so only this direction is checked, plus the reverse properties
+/// (`BoundBy=`, `ConsistsOf=`, `UpheldBy=`, `OnFailureOf=`, `OnSuccessOf=`) of the edges whose
+/// two units were both compared. Units systemd hasn't reloaded since
 /// their files changed are reported, not compared.
 #[test]
 fn system_default_target_dependencies_match_the_running_systemd() {
@@ -262,6 +264,55 @@ fn compare_default_target(scope: Scope) {
                             graph
                                 .unit(&edge.to)
                                 .map_or_else(|| vec![edge.to.clone()], |u| u.names.clone()),
+                        );
+                        if loaded_at.is_some_and(|t| changed_since(&loader, &names, t)) {
+                            changed.push(line);
+                        } else {
+                            mismatches.push(line);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The automatic reverse properties of the dependencies the executor reacts to
+    // (`systemd.unit(5)`'s table of dependencies and their inverses): the unit named sees the
+    // declaring one, as Rookery's `DependencyGraph::on` does.
+    let fresh: BTreeSet<String> = ids.iter().map(|id| (*id).to_string()).collect();
+    for (kind, reverse) in [
+        (DependencyKind::BindsTo, "BoundBy"),
+        (DependencyKind::PartOf, "ConsistsOf"),
+        (DependencyKind::Upholds, "UpheldBy"),
+        (DependencyKind::OnFailure, "OnFailureOf"),
+        (DependencyKind::OnSuccess, "OnSuccessOf"),
+    ] {
+        let targets: Vec<String> = graph
+            .dependencies()
+            .filter(|d| d.kind == kind)
+            .filter(|d| fresh.contains(&d.from.to_string()) && fresh.contains(&d.to.to_string()))
+            .map(|d| d.to.to_string())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for chunk in targets.chunks(64) {
+            let theirs = systemd_show(scope, reverse, chunk.iter().map(String::as_str));
+            for (id, systemd) in chunk.iter().zip(theirs) {
+                let to = UnitName::parse(id).unwrap();
+                for edge in graph.on(&to, kind) {
+                    if !fresh.contains(&edge.from.to_string()) {
+                        continue;
+                    }
+                    edges += 1;
+                    if !systemd.contains(&edge.from.to_string()) {
+                        let line =
+                            format!("{id}: {reverse}={} not in systemd's {systemd:?}", edge.from);
+                        let mut names =
+                            graph.unit(&to).map(|u| u.names.clone()).unwrap_or_default();
+                        names.extend(
+                            graph
+                                .unit(&edge.from)
+                                .map(|u| u.names.clone())
+                                .unwrap_or_default(),
                         );
                         if loaded_at.is_some_and(|t| changed_since(&loader, &names, t)) {
                             changed.push(line);

@@ -61,6 +61,9 @@ const NO_CGROUPS: &str = "no cgroups under droidc";
 const NO_USERS: &str = "no user switching under droidc";
 const PLANNED: &str = "not implemented yet";
 const NO_ACTIONS: &str = "droidc doesn't reboot, power off or exit on a unit's behalf";
+const NO_NAMESPACES: &str = "no namespaces to join under droidc";
+const JOB_MODE_PLANNED: &str = "not implemented yet, replace is used";
+const JOB_MODE_INVALID: &str = "not a job mode, replace is used";
 
 /// A supported setting whose value may still ask for something the stand-in doesn't do: the
 /// reason, if `value` does.
@@ -78,6 +81,15 @@ fn unsupported_value(section: &str, key: &str, value: &str) -> Option<&'static s
         {
             Some(PLANNED)
         }
+        // The modes `systemd.unit(5)` lists for these; the executor falls back to `replace` for
+        // the two the planner doesn't have and for anything else.
+        ("Unit", "OnFailureJobMode" | "OnSuccessJobMode") => match value {
+            "" | "fail" | "replace" | "isolate" | "ignore-dependencies" | "ignore-requirements" => {
+                None
+            }
+            "replace-irreversibly" | "flush" => Some(JOB_MODE_PLANNED),
+            _ => Some(JOB_MODE_INVALID),
+        },
         _ => None,
     }
 }
@@ -100,10 +112,10 @@ const UNIT_KEYS: &[&str] = &[
     "ReloadPropagatedFrom",
     "PropagatesStopTo",
     "StopPropagatedFrom",
-    "JoinsNamespaceOf",
     "RequiresMountsFor",
     "WantsMountsFor",
     "OnFailureJobMode",
+    "OnSuccessJobMode",
     "IgnoreOnIsolate",
     "StopWhenUnneeded",
     "RefuseManualStart",
@@ -263,7 +275,6 @@ const MOUNT_NS: &[&str] = &[
     "ExtensionImages",
     "NetworkNamespacePath",
     "IPCNamespacePath",
-    "JoinsNamespaceOf",
     "ProcSubset",
     "PrivateMounts",
 ];
@@ -302,6 +313,9 @@ fn starts(key: &str, prefixes: &[&str]) -> bool {
 /// How `section`/`key` is treated in a unit of type `ty`.
 pub fn classify(ty: UnitType, section: &str, key: &str) -> Support {
     match section {
+        // It joins the network, IPC and `/tmp` namespaces of another unit (`systemd.unit(5)`),
+        // which only matter with the `Private*=` settings ignored above.
+        "Unit" if key == "JoinsNamespaceOf" => Support::Ignored(NO_NAMESPACES),
         "Unit" => {
             if UNIT_KEYS.contains(&key) || key.starts_with("Condition") || key.starts_with("Assert")
             {
@@ -501,6 +515,54 @@ mod tests {
             vec![
                 "a.service: ignoring JobTimeoutAction=reboot-force (droidc doesn't reboot, power off or exit on a unit's behalf)",
                 "a.service: ignoring SuccessAction=exit (droidc doesn't reboot, power off or exit on a unit's behalf)",
+            ]
+        );
+    }
+
+    /// `systemd.unit(5)`: `JoinsNamespaceOf=` joins another unit's network, IPC and `/tmp`
+    /// namespaces, so it is logged and ignored; the dependency settings the executor acts on are
+    /// not; `OnSuccessJobMode=`/`OnFailureJobMode=` take the listed `--job-mode=` values, and the
+    /// ones the planner lacks fall back to `replace`.
+    #[test]
+    fn propagation_settings_and_joins_namespace_of_are_accounted_for() {
+        let s = UnitType::Service;
+        for key in [
+            "BindsTo",
+            "PartOf",
+            "Upholds",
+            "OnFailure",
+            "OnSuccess",
+            "OnFailureJobMode",
+            "OnSuccessJobMode",
+            "StopWhenUnneeded",
+            "PropagatesStopTo",
+            "StopPropagatedFrom",
+            "PropagatesReloadTo",
+            "ReloadPropagatedFrom",
+        ] {
+            assert_eq!(classify(s, "Unit", key), Support::Supported, "{key}");
+        }
+        assert_eq!(
+            classify(s, "Unit", "JoinsNamespaceOf"),
+            Support::Ignored(NO_NAMESPACES)
+        );
+        // Not a `[Service]` setting at all, as systemd warns.
+        assert_eq!(classify(s, "Service", "JoinsNamespaceOf"), Support::Unknown);
+        let t = TempDir::new();
+        t.write(
+            "u/a.service",
+            "[Unit]\nJoinsNamespaceOf=b.service\nJoinsNamespaceOf=\nBindsTo=b.service\nStopWhenUnneeded=yes\nOnFailureJobMode=isolate\nOnSuccessJobMode=flush\nOnFailureJobMode=sideways\n[Service]\nExecStart=/x\n",
+        );
+        let u = Loader::new(SearchPath::from_dirs([t.path().join("u")]))
+            .load_str("a.service")
+            .unwrap();
+        let lines: Vec<String> = notices(&u).iter().map(|n| n.to_string()).collect();
+        assert_eq!(
+            lines,
+            [
+                "a.service: ignoring JoinsNamespaceOf=b.service (no namespaces to join under droidc)",
+                "a.service: ignoring OnSuccessJobMode=flush (not implemented yet, replace is used)",
+                "a.service: ignoring OnFailureJobMode=sideways (not a job mode, replace is used)",
             ]
         );
     }
