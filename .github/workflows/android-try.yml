@@ -40,9 +40,14 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
-          # cargo-ndk's own `test` subcommand is not `cargo test --no-run`, and cargo's newer
-          # build-dir layout no longer keeps executables in deps/, so ask cargo where they are.
-          cargo ndk -t x86_64 --platform 26 build --workspace --tests --message-format=json > build.json
+          # cargo-ndk drops --message-format and its own `test` is not `cargo test --no-run`, and
+          # cargo's newer build-dir layout no longer keeps executables in deps/. So set the NDK
+          # linker the way cargo-ndk does and ask cargo for the executables.
+          bin=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$bin/x86_64-linux-android26-clang
+          export CC_x86_64_linux_android=$bin/x86_64-linux-android26-clang
+          export AR_x86_64_linux_android=$bin/llvm-ar
+          cargo build --workspace --tests --target x86_64-linux-android --message-format=json > build.json
           jq -R -r 'fromjson? | select(.executable != null and .profile.test == true) | .executable' build.json \
             | sort -u > test-bins.txt
           echo "Test binaries:"; cat test-bins.txt
