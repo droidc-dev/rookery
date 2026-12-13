@@ -359,10 +359,10 @@ struct Change {
     /// It entered `failed` from any other state, `inactive` included (a start refused by the
     /// start limit), or passed through it on an automatic restart: what `OnFailure=` reacts to.
     entered_failed: bool,
-    /// A target or other unit that runs nothing went down only in passing, under a restart job
-    /// that has already ended when this is reacted to: `BindsTo=` doesn't react, as the job that
-    /// brings it back is still there in systemd when it would. (`Upholds=` finds it up again by
-    /// then.) A service's restart job is still running then, which spares what is bound to it.
+    /// It went down only in passing, on its way straight back up under a restart job (or a start
+    /// job that waited for it to stop), which may have ended by the time this is reacted to:
+    /// `BindsTo=` doesn't react, as the job that brings it back is still there in systemd when it
+    /// would. (`Upholds=` finds it up again by then.) Not set when the start was refused.
     returning: bool,
 }
 
@@ -1439,8 +1439,9 @@ impl Executor {
         let (state, sub) = (s.active_state(), s.state());
         // A restart, or a start that waited for the service to stop, went down on the way from
         // stopping to starting: other units react to that as to any stop, and to what follows
-        // as a change from there. `BindsTo=` spares what is bound to it while its job is still
-        // there to bring it back, not once a start the start limit refused has ended it.
+        // as a change from there. `BindsTo=` spares what is bound to it when the start went ahead
+        // (its job may be done already, for a service with nothing to run on start), not when the
+        // start limit refused it and the unit is down.
         let passed = s.take_passed_down();
         if let Some(down) = passed {
             self.changes.push_back(Change {
@@ -1448,7 +1449,7 @@ impl Executor {
                 went_down: Some(down),
                 came_up: false,
                 entered_failed: down == ActiveState::Failed,
-                returning: false,
+                returning: !is_down(state),
             });
         }
         let was = passed.unwrap_or(was);
@@ -3237,7 +3238,11 @@ mod tests {
         t.request("a.service", JobType::Restart);
         t.spawned("a.service", Role::Control, 11);
         t.exit("a.service", 11, 0);
-        t.exit("a.service", 10, 0);
+        let effects = t.exit("a.service", 10, 0);
+        assert_eq!(
+            logs(&effects),
+            ["ok.target: starting: a.service is inactive (OnSuccess=)"]
+        );
         assert_eq!(t.state("ok.target"), "active");
         assert_eq!(t.state("fail.target"), "inactive");
         assert_eq!(t.state("a.service"), "activating");
@@ -3302,13 +3307,65 @@ mod tests {
             );
             assert_eq!(t.state("a.service"), "failed");
             assert_eq!(t.state(hook), "active", "{stop_code}");
-            assert!(
-                logs(&effects)
-                    .iter()
-                    .any(|l| l.starts_with("b.service: stopping: a.service, which it is bound to")),
-                "{effects:?}"
-            );
+            let (passed, kind) = if stop_code == 0 {
+                ("inactive", "OnSuccess")
+            } else {
+                ("failed", "OnFailure")
+            };
+            let mut expected = vec![
+                "a.service: start request repeated too quickly (StartLimitBurst=1 within 10s), \
+                 refusing to start"
+                    .to_string(),
+                format!("{hook}: starting: a.service is {passed} ({kind}=)"),
+                format!(
+                    "b.service: stopping: a.service, which it is bound to (BindsTo=), is {passed}"
+                ),
+            ];
+            if stop_code == 0 {
+                // Then failed, by the start limit.
+                expected.push("fail.target: starting: a.service is failed (OnFailure=)".into());
+            }
+            assert_eq!(logs(&effects), expected, "{stop_code}");
         }
+    }
+
+    /// A restart of a service with nothing to run on start (`RemainAfterExit=yes`, only
+    /// `ExecStop=`): the restart job is done within the call that ends the stop, before the pass
+    /// through inactive is reacted to, and still what is bound to it isn't stopped
+    /// (`tests/differential/restart-instant.case`).
+    #[test]
+    fn a_restart_done_at_once_spares_what_is_bound_to_the_unit() {
+        let mut t = units(&[
+            (
+                "a.service",
+                "OnSuccess=ok.target\n[Service]\nType=oneshot\nRemainAfterExit=yes\n\
+                 ExecStop=/bin/stop\n",
+            ),
+            ("ok.target", ""),
+            (
+                "b.service",
+                "BindsTo=a.service\n[Service]\nExecStart=/bin/b\n",
+            ),
+        ]);
+        t.request("a.service", JobType::Start);
+        assert_eq!(t.state("a.service"), "active");
+        run_simple(&mut t, "b.service", 20);
+        t.request("a.service", JobType::Restart);
+        t.exit("b.service", 20, 0);
+        t.spawned("b.service", Role::Main, 21);
+        assert_eq!(t.state("b.service"), "active");
+        t.spawned("a.service", Role::Control, 11);
+        let effects = t.exit("a.service", 11, 0);
+        assert!(
+            effects.contains(&"a.service restart done".to_string()),
+            "{effects:?}"
+        );
+        assert_eq!(
+            logs(&effects),
+            ["ok.target: starting: a.service is inactive (OnSuccess=)"]
+        );
+        assert_eq!(t.state("a.service"), "active");
+        assert_eq!(t.state("b.service"), "active");
     }
 
     /// A start job that waits for a service stopping on its own: the service goes down in
