@@ -1,0 +1,91 @@
+# systemd unloads a unit that is inactive, has no job and isn't referenced by a unit it keeps (any
+# dependency setting names the other unit), so the next start loads it afresh: StartLimitBurst=
+# counts from zero again, and NRestarts and Result are reset. held.service and ordered.service end
+# cleanly but are referenced by an active target (Wants=, After=); loose.service only by a target
+# that never started. collect.service fails with CollectMode=inactive-or-failed. kept.service,
+# also referenced, restarts twice and is stopped.
+--- holder.target
+[Unit]
+DefaultDependencies=no
+Wants=held.service
+After=ordered.service kept.service
+--- idle.target
+[Unit]
+DefaultDependencies=no
+Wants=loose.service
+--- held.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=2
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- ordered.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=2
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- loose.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=2
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- collect.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=2
+CollectMode=inactive-or-failed
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@; exit 1'
+--- kept.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=100ms
+ExecStart=/bin/sh -c 'n=$$(cat @DIR@/count 2>/dev/null || echo 0); n=$$((n + 1)); echo $$n > @DIR@/count; echo "%n run $$n" >> @LOG@; [ $$n -ge 3 ] && exec sleep 300; exit 1'
+--- script
+start holder.target
+settle
+start held.service
+start held.service
+start held.service
+settle
+checkpoint
+start ordered.service
+start ordered.service
+start ordered.service
+settle
+checkpoint
+start loose.service
+start loose.service
+start loose.service
+start loose.service
+settle
+checkpoint
+start collect.service
+start collect.service
+start collect.service
+start collect.service
+settle
+checkpoint
+start kept.service
+sleep 2000
+stop kept.service
+settle
+checkpoint

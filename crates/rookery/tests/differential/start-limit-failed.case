@@ -1,0 +1,54 @@
+# StartLimitBurst=2 on services whose runs fail: a failed unit stays loaded, so its starts count.
+# mixed.service succeeds three times (unloaded after each) and then fails; recover.service fails
+# twice and then never gets to succeed.
+--- fail.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=2
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@; exit 1'
+--- mixed.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=2
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'n=$$(cat @DIR@/mixed 2>/dev/null || echo 0); echo $$((n + 1)) > @DIR@/mixed; echo "%n run" >> @LOG@; [ $$n -lt 3 ]'
+--- recover.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=2
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'n=$$(cat @DIR@/recover 2>/dev/null || echo 0); echo $$((n + 1)) > @DIR@/recover; echo "%n run" >> @LOG@; [ $$n -ge 2 ]'
+--- script
+start fail.service
+start fail.service
+start fail.service
+start fail.service
+settle
+checkpoint
+start mixed.service
+start mixed.service
+start mixed.service
+start mixed.service
+start mixed.service
+start mixed.service
+start mixed.service
+settle
+checkpoint
+start recover.service
+start recover.service
+start recover.service
+start recover.service
+start recover.service
+start recover.service
+settle
+checkpoint

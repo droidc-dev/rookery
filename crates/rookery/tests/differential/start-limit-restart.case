@@ -1,0 +1,33 @@
+# StartLimitBurst=2 with restart jobs and automatic restarts, which keep a service loaded, so
+# its starts count even though every run ends cleanly. up.service is restarted while active;
+# loop.service restarts on its own after each clean exit.
+--- up.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=2
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'echo "%n run" >> @LOG@'
+ExecStart=/bin/sleep 300
+--- loop.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=2
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=100ms
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- script
+start up.service
+restart up.service
+restart up.service
+settle
+checkpoint
+start loop.service
+sleep 2000
+checkpoint

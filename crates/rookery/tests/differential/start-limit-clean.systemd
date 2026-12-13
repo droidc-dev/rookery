@@ -1,0 +1,43 @@
+checkpoint 1
+job ok.service start done
+order 1 ok.service run
+order 2 ok.service run
+order 3 ok.service run
+order 4 ok.service run
+order 5 ok.service run
+state long.service inactive dead success 0
+state ok.service inactive dead success 0
+state remain.service inactive dead success 0
+state true.service inactive dead success 0
+checkpoint 2
+job true.service start done
+order 6 true.service run
+order 7 true.service run
+order 8 true.service run
+order 9 true.service run
+state long.service inactive dead success 0
+state ok.service inactive dead success 0
+state remain.service inactive dead success 0
+state true.service inactive dead success 0
+checkpoint 3
+job long.service start done
+job long.service stop done
+order 10 long.service run
+order 11 long.service run
+order 12 long.service run
+order 13 long.service run
+state long.service active running success 0
+state ok.service inactive dead success 0
+state remain.service inactive dead success 0
+state true.service inactive dead success 0
+checkpoint 4
+job remain.service start done
+job remain.service stop done
+order 14 remain.service run
+order 15 remain.service run
+order 16 remain.service run
+order 17 remain.service run
+state long.service active running success 0
+state ok.service inactive dead success 0
+state remain.service active exited success 0
+state true.service inactive dead success 0

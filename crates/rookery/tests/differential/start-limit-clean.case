@@ -1,0 +1,75 @@
+# StartLimitBurst=2 on services whose runs all end cleanly, started past the burst: nothing
+# references them, so systemd unloads each once it is inactive and the count starts again (#37).
+--- ok.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=2
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- true.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=2
+
+[Service]
+Type=simple
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- long.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=2
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'echo "%n run" >> @LOG@'
+ExecStart=/bin/sleep 300
+--- remain.service
+[Unit]
+DefaultDependencies=no
+StartLimitIntervalSec=30s
+StartLimitBurst=2
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n run" >> @LOG@'
+--- script
+start ok.service
+start ok.service
+start ok.service
+start ok.service
+start ok.service
+settle
+checkpoint
+start true.service
+settle
+start true.service
+settle
+start true.service
+settle
+start true.service
+settle
+checkpoint
+start long.service
+stop long.service
+start long.service
+stop long.service
+start long.service
+stop long.service
+start long.service
+settle
+checkpoint
+start remain.service
+stop remain.service
+start remain.service
+stop remain.service
+start remain.service
+stop remain.service
+start remain.service
+settle
+checkpoint

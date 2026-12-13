@@ -1,0 +1,64 @@
+checkpoint 1
+job held.service start done
+job held.service start failed
+job holder.target start done
+order 1 held.service run
+order 2 held.service run
+state collect.service inactive dead success 0
+state held.service failed failed start-limit-hit 0
+state holder.target active active
+state idle.target inactive dead
+state kept.service inactive dead success 0
+state loose.service inactive dead success 0
+state ordered.service inactive dead success 0
+checkpoint 2
+job ordered.service start done
+job ordered.service start failed
+order 3 ordered.service run
+order 4 ordered.service run
+state collect.service inactive dead success 0
+state held.service failed failed start-limit-hit 0
+state holder.target active active
+state idle.target inactive dead
+state kept.service inactive dead success 0
+state loose.service inactive dead success 0
+state ordered.service failed failed start-limit-hit 0
+checkpoint 3
+job loose.service start done
+order 5 loose.service run
+order 6 loose.service run
+order 7 loose.service run
+order 8 loose.service run
+state collect.service inactive dead success 0
+state held.service failed failed start-limit-hit 0
+state holder.target active active
+state idle.target inactive dead
+state kept.service inactive dead success 0
+state loose.service inactive dead success 0
+state ordered.service failed failed start-limit-hit 0
+checkpoint 4
+job collect.service start failed
+order 9 collect.service run
+order 10 collect.service run
+order 11 collect.service run
+order 12 collect.service run
+state collect.service inactive dead success 0
+state held.service failed failed start-limit-hit 0
+state holder.target active active
+state idle.target inactive dead
+state kept.service inactive dead success 0
+state loose.service inactive dead success 0
+state ordered.service failed failed start-limit-hit 0
+checkpoint 5
+job kept.service start done
+job kept.service stop done
+order 13 kept.service run 1
+order 14 kept.service run 2
+order 15 kept.service run 3
+state collect.service inactive dead success 0
+state held.service failed failed start-limit-hit 0
+state holder.target active active
+state idle.target inactive dead
+state kept.service inactive dead success 2
+state loose.service inactive dead success 0
+state ordered.service failed failed start-limit-hit 0

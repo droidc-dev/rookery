@@ -1,0 +1,25 @@
+checkpoint 1
+job fail.service start failed
+order 1 fail.service run
+order 2 fail.service run
+state fail.service failed failed start-limit-hit 0
+state mixed.service inactive dead success 0
+state recover.service inactive dead success 0
+checkpoint 2
+job mixed.service start done
+job mixed.service start failed
+order 3 mixed.service run
+order 4 mixed.service run
+order 5 mixed.service run
+order 6 mixed.service run
+order 7 mixed.service run
+state fail.service failed failed start-limit-hit 0
+state mixed.service failed failed start-limit-hit 0
+state recover.service inactive dead success 0
+checkpoint 3
+job recover.service start failed
+order 8 recover.service run
+order 9 recover.service run
+state fail.service failed failed start-limit-hit 0
+state mixed.service failed failed start-limit-hit 0
+state recover.service failed failed start-limit-hit 0

@@ -13,7 +13,9 @@
 //! late fails the job and the service runs on. [`Service::restart`] stops with
 //! `RestartKillSignal=` and starts again without passing through inactive. Every start, automatic
 //! restarts included, counts against `StartLimitBurst=`; past it the service fails with
-//! `start-limit-hit` ([`Service::reset_failed`] forgets the count). `RuntimeMaxSec=` stops a
+//! `start-limit-hit`. [`Service::reset_failed`] forgets the count, and so does
+//! [`Service::collect`], which the executor calls where systemd would unload the unit (an
+//! inactive service nothing keeps loaded starts afresh each time). `RuntimeMaxSec=` stops a
 //! service that has run too long, with `timeout`. Not here yet: the watchdog, `ExitType=cgroup`,
 //! `RuntimeRandomizedExtraSec=`, and acting on `STOPPING=1`,
 //! which is accepted and otherwise ignored.
@@ -517,6 +519,31 @@ impl Service {
         if self.state == SubState::Failed {
             self.state = SubState::Dead;
         }
+    }
+
+    /// Whether systemd could unload the service (`unit_may_gc()`): it is `inactive`, or `failed`
+    /// with `CollectMode=inactive-or-failed`, with no job and no process left (an automatic restart
+    /// waiting to happen keeps it). Whether another unit still references it is the executor's to
+    /// check.
+    #[must_use]
+    pub fn collectable(&self) -> bool {
+        let down = match self.state {
+            SubState::Dead => true,
+            SubState::Failed => self.config.collect_failed,
+            _ => false,
+        };
+        down && self.job.is_none()
+            && self.main_pid.is_none()
+            && self.control_pid.is_none()
+            && self.empty
+    }
+
+    /// The manager unloaded the service ([`Service::collectable`], and nothing keeps it): the
+    /// next start finds it as freshly loaded, with no starts counted against `StartLimitBurst=`,
+    /// no automatic restarts (`NRestarts`) and result `success`, `inactive` even if it had failed.
+    /// That is what [`Service::reset_failed`] forgets too.
+    pub fn collect(&mut self) {
+        self.reset_failed();
     }
 
     pub fn abandon_job(&mut self) {
