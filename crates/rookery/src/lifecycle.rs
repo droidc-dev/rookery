@@ -488,6 +488,9 @@ impl Service {
         }
         self.job = Some(Job::Stop);
         self.start_queued = false;
+        // A restart's stop half that left the service down kept the store for its start half,
+        // which this stop replaces.
+        self.let_go_of_restart();
         self.restarting = restarting;
         self.stop_requested = true;
         match self.state {
@@ -518,19 +521,40 @@ impl Service {
     /// `inactive` or `failed` as the stop leaves it (a failed stop doesn't fail the restart), and
     /// the service stays there: the start half is a [`Service::start`] the manager makes once the
     /// restart's ordering lets it start, so other units can stop and start in between, as systemd
-    /// turns a restart job into a start job once its stop is done. A service that is down, or
-    /// waiting to restart on its own, has nothing to stop and is left as it is, the job result
-    /// coming at once; one already stopping on its own gives it once stopped. Doesn't count as the
-    /// service stopping on its own (no `Restart=`).
+    /// turns a restart job into a start job once its stop is done. A service that is down has
+    /// nothing to stop, the job result coming at once; one waiting to restart on its own is
+    /// stopped there, so that it doesn't restart on its own before the start half (the store kept
+    /// for that restart stays kept); one already stopping on its own gives it once stopped.
+    /// Doesn't count as the service stopping on its own (no `Restart=`). If the start half then
+    /// doesn't start it (ruled out, replaced, timed out), the manager calls
+    /// [`Service::drop_restart`].
     pub fn restart(&mut self, now: Instant) -> Vec<Action> {
-        if matches!(
-            self.state,
-            SubState::Dead | SubState::Failed | SubState::AutoRestart
-        ) {
-            self.actions.push(Action::JobFinished(JobResult::Done));
-            return self.take();
+        match self.state {
+            SubState::AutoRestart => {
+                self.set_deadline(None);
+                self.state = SubState::Dead;
+                self.restarting = true;
+                self.actions.push(Action::JobFinished(JobResult::Done));
+                self.take()
+            }
+            _ => self.stop_as(now, true),
         }
-        self.stop_as(now, true)
+    }
+
+    /// A restart's start half won't start the service, left down by the stop half: the
+    /// descriptor store kept for that start is released, unless `FileDescriptorStorePreserve=yes`
+    /// keeps it. Does nothing to a service that isn't waiting for a restart's start half.
+    pub fn drop_restart(&mut self) -> Vec<Action> {
+        self.let_go_of_restart();
+        self.take()
+    }
+
+    fn let_go_of_restart(&mut self) {
+        if matches!(self.state, SubState::Dead | SubState::Failed)
+            && std::mem::take(&mut self.restarting)
+        {
+            self.release_fd_store(false);
+        }
     }
 
     /// Reloads the service, as a reload job, if it is up (running, or exited with
@@ -615,6 +639,11 @@ impl Service {
     pub fn abandon_job(&mut self) {
         self.job = None;
         self.start_queued = false;
+        // A restart's stop half carries on as a plain stop: no start half follows to keep the
+        // descriptor store for.
+        if !matches!(self.state, SubState::Dead | SubState::Failed) {
+            self.restarting = false;
+        }
     }
 
     /// A command started, as `pid`.
@@ -1525,9 +1554,9 @@ impl Service {
         }
         let failed = self.result != ServiceResult::Success;
         let restart = self.should_restart();
-        // A restart job's stop keeps what a restart keeps; its start half comes from the manager.
-        let restarting = std::mem::take(&mut self.restarting);
-        self.release_fd_store(restart || restarting);
+        // A restart job's stop keeps what a restart keeps for its start half, which comes from
+        // the manager (`restarting` stays set until it starts, or [`Service::drop_restart`]).
+        self.release_fd_store(restart || self.restarting);
         self.set_deadline(restart.then(|| now + self.config.restart_sec));
         self.state = if restart {
             SubState::AutoRestart
@@ -2745,15 +2774,20 @@ mod tests {
         assert_eq!(t.exit(101, 0), ["kill All 15", "kill All 18"]);
         assert_eq!(t.gone(), ["timer off", "job Done"]);
         assert_eq!(t.state(), "failed");
-        // Waiting to restart on its own: left to it, which the start half joins.
+        // Waiting to restart on its own: stopped there, so it doesn't restart on its own before
+        // the start half, which starts it as a start job does (zeroing NRestarts).
         let mut t = service("ExecStart=/bin/main\nRestart=always\n");
         t.up(100);
         t.exit(100, 1);
         t.gone();
         assert_eq!(t.state(), "auto-restart");
-        assert_eq!(t.restart(), ["job Done"]);
-        assert_eq!(t.state(), "auto-restart");
-        assert_eq!(t.start(), ["timer 90", "spawn main /bin/main (fork)"]);
+        assert_eq!(t.service.restarts(), 0);
+        assert_eq!(t.restart(), ["timer off", "job Done"]);
+        assert_eq!(t.state(), "dead");
+        assert_eq!(t.timer(1.0), [] as [String; 0]);
+        assert_eq!(t.state(), "dead");
+        assert_eq!(t.start(), ["timer 91", "spawn main /bin/main (fork)"]);
+        assert_eq!(t.service.restarts(), 0);
         // One that is still starting is stopped.
         let mut t = service("ExecStartPre=/bin/pre\nExecStart=/bin/main\n");
         t.start();
@@ -3116,6 +3150,78 @@ mod tests {
             seen.push(released(actions));
         }
         [seen[0], seen[1], seen[2], seen[3]]
+    }
+
+    #[test]
+    fn a_restart_keeps_the_store_for_its_start_half_and_lets_go_of_it_without_one() {
+        let released = |actions: &[String]| actions.iter().any(|a| a == "fd release");
+        let down = |extra: &str| {
+            let mut t = service(&format!(
+                "ExecStart=/bin/main\nFileDescriptorStoreMax=1\nFileDescriptorStorePreserve=restart\n{extra}"
+            ));
+            t.up(100);
+            let mut actions = Vec::new();
+            if extra.is_empty() {
+                let a = t.service.restart(t.now);
+                actions.extend(t.show(a));
+                actions.extend(t.exit(100, 0));
+                actions.extend(t.gone());
+            } else {
+                // Waiting to restart on its own when the restart comes.
+                actions.extend(t.exit(100, 1));
+                actions.extend(t.gone());
+                assert_eq!(t.state(), "auto-restart");
+                let a = t.service.restart(t.now);
+                actions.extend(t.show(a));
+            }
+            assert_eq!(t.state(), "dead");
+            assert!(!released(&actions), "{actions:?}");
+            t
+        };
+        for extra in ["", "Restart=on-failure\n"] {
+            // The start half starts it: kept.
+            let mut t = down(extra);
+            assert!(!released(&t.start()));
+            // The start half never comes (ruled out, failed by a dependency, timed out): let go.
+            let mut t = down(extra);
+            let a = t.service.drop_restart();
+            assert_eq!(t.show(a), ["fd release"]);
+            let a = t.service.drop_restart();
+            assert_eq!(t.show(a), [] as [String; 0]);
+            // A stop job takes its place: let go.
+            let mut t = down(extra);
+            assert!(released(&t.stop()));
+            // Abandoned while stopping (the job timed out): it stops as a plain stop does.
+            let mut t = service(
+                "ExecStart=/bin/main\nFileDescriptorStoreMax=1\nFileDescriptorStorePreserve=restart\n",
+            );
+            t.up(100);
+            let a = t.service.restart(t.now);
+            t.show(a);
+            t.service.abandon_job();
+            let mut actions = t.exit(100, 0);
+            actions.extend(t.gone());
+            assert!(released(&actions), "{actions:?}");
+        }
+        // A stop during the stop half: released once, when it is down.
+        let mut t = service(
+            "ExecStart=/bin/main\nFileDescriptorStoreMax=1\nFileDescriptorStorePreserve=restart\n",
+        );
+        t.up(100);
+        let a = t.service.restart(t.now);
+        t.show(a);
+        let mut actions = t.stop();
+        assert!(!released(&actions), "{actions:?}");
+        actions.extend(t.exit(100, 0));
+        actions.extend(t.gone());
+        let count = actions.iter().filter(|a| *a == "fd release").count();
+        assert_eq!(count, 1, "{actions:?}");
+        // Not restarting: nothing to let go of.
+        let mut t = service(
+            "ExecStart=/bin/main\nFileDescriptorStoreMax=1\nFileDescriptorStorePreserve=restart\n",
+        );
+        let a = t.service.drop_restart();
+        assert_eq!(t.show(a), [] as [String; 0]);
     }
 
     #[test]

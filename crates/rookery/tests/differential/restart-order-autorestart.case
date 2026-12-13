@@ -1,0 +1,31 @@
+# A restart of b.service while u.service, which requires it and is ordered after it, waits to
+# restart on its own (#2): u.service's automatic restart is replaced by the restart job, whose
+# start waits for b.service's; it must not start while b.service is stopped (b.service's stop
+# outlasts u.service's RestartSec=). u.service crashes only the first time.
+--- b.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+ExecStop=/bin/sh -c 'sleep 2; echo "%n stop" >> @LOG@'
+--- u.service
+[Unit]
+DefaultDependencies=no
+Requires=b.service
+After=b.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=1s
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@; test -e @DIR@/crashed && exec sleep 300; touch @DIR@/crashed; exit 1'
+--- script
+start u.service
+sleep 300
+checkpoint
+restart b.service
+settle
+checkpoint

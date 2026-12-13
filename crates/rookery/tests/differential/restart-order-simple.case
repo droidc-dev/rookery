@@ -1,0 +1,30 @@
+# Restart ordering with services that keep running (#2): r.service, Type=exec, requires
+# a.service, Type=simple, and is ordered after it; restarting a.service stops r.service, then
+# a.service, then starts them again in order. ExecStopPost= logs each stop once its process is gone.
+--- a.service
+[Unit]
+DefaultDependencies=no
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStart=/bin/sleep 300
+ExecStopPost=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- r.service
+[Unit]
+DefaultDependencies=no
+Requires=a.service
+After=a.service
+
+[Service]
+Type=exec
+ExecStartPre=/bin/sh -c 'sleep 0.1; echo "%n start" >> @LOG@'
+ExecStart=/bin/sleep 300
+ExecStopPost=/bin/sh -c 'sleep 0.1; echo "%n stop" >> @LOG@'
+--- script
+start r.service
+settle
+checkpoint
+restart a.service
+settle
+checkpoint
