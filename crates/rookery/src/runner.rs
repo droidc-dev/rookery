@@ -528,7 +528,12 @@ const PID_FILE_MAX: u64 = 64;
 fn read_pid(path: &Path) -> Result<u32, PidFileError> {
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC).bits() as i32)
+        .custom_flags(
+            OFlags::NOFOLLOW
+                .union(OFlags::NONBLOCK)
+                .union(OFlags::CLOEXEC)
+                .bits() as i32,
+        )
         .open(path)
         .map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => PidFileError::Missing,

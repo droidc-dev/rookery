@@ -230,3 +230,48 @@ fn a_forking_start_waits_for_its_pid_file() {
         );
     }
 }
+
+/// A start that leaves nothing for its `PIDFile=` to name fails at once, though no process is
+/// tracked and the runner is told it may wait long: the look that decides it is made on the tick,
+/// not at the unit's timeout.
+#[test]
+fn a_start_with_nothing_left_is_decided_on_the_tick() {
+    become_subreaper().unwrap();
+    let dir = std::env::temp_dir().join(format!("rookery-pidfile-gone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("units")).unwrap();
+    forking(&dir, "gone", "exit 0", "");
+    let unit = n("gone.service");
+    let loader = Loader::new(SearchPath::from_dirs([dir.join("units")]));
+    let config = RunnerConfig {
+        scope: Scope::System,
+        manager_environment: manager_environment(),
+        process_environment: Vec::new(),
+        home: None,
+        shell: None,
+        notify_socket: None,
+        host: Host::default(),
+        facts: SpecContext::for_unit(unit.clone(), Scope::System),
+    };
+    let mut runner =
+        Runner::new(DependencyGraph::load(&loader, &unit, Scope::System), config).unwrap();
+    let guard = Guard(&mut runner, vec![unit.clone()], dir.clone());
+    let r = &mut *guard.0;
+    let started = Instant::now();
+    r.request(&unit, JobType::Start, JobMode::Replace).unwrap();
+    while !r.is_idle() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            r.take_log()
+        );
+        r.step(Duration::from_secs(5));
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        started.elapsed()
+    );
+    let service = r.executor().service(&unit).unwrap();
+    assert_eq!(service.result(), ServiceResult::Protocol);
+}
