@@ -20,6 +20,7 @@
 //! - [`lifecycle`]: one service's states, from its settings, as a state machine without I/O.
 //! - [`limits`]: a unit's limits on its jobs (`JobTimeoutSec=`) and starts (`StartLimitBurst=`).
 //! - [`notify`]: the `sd_notify` socket and its messages.
+//! - [`fdstore`]: the descriptors a service stored with `FDSTORE=1`, for its next start.
 //! - [`time`]: time spans (`5s`, `1min 30s`, `infinity`).
 //! - [`job`]: the jobs a start or stop request becomes, and their order.
 //! - [`exec`]: what one `Exec*=` command runs as, and starting it.
@@ -32,6 +33,7 @@
 pub mod condition;
 pub mod exec;
 pub mod executor;
+pub mod fdstore;
 pub mod graph;
 pub mod job;
 pub mod lifecycle;

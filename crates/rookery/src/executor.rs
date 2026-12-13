@@ -121,7 +121,7 @@ use crate::condition::{self, Host, Outcome};
 use crate::exec::StopFacts;
 use crate::graph::{DependencyGraph, DependencyKind};
 use crate::job::{JobMode, JobType, Snapshot, Transaction};
-use crate::lifecycle::{self, ActiveState, Role, Service, SubState, Target};
+use crate::lifecycle::{self, ActiveState, FdStoreOp, Role, Service, SubState, Target};
 use crate::limits::JobTimeouts;
 use crate::loader::LoadState;
 use crate::name::{UnitName, UnitType};
@@ -227,6 +227,12 @@ pub enum Effect {
     JobFinished {
         job: JobInfo,
         result: JobResult,
+    },
+    /// Do `op` to the unit's descriptor store. For [`FdStoreOp::Store`] the descriptors are the
+    /// ones that came with the notification being handled ([`Executor::notify`]).
+    FdStore {
+        unit: UnitName,
+        op: FdStoreOp,
     },
     /// A line for the journal, prefixed with the unit's name.
     Log(String),
@@ -1617,6 +1623,10 @@ impl Executor {
                     unit: unit.clone(),
                     at,
                 },
+                lifecycle::Action::FdStore(op) => Effect::FdStore {
+                    unit: unit.clone(),
+                    op,
+                },
                 lifecycle::Action::FindMainPid => Effect::FindMainPid {
                     unit: unit.clone(),
                     pid_file: pid_file.clone(),
@@ -1931,6 +1941,7 @@ mod tests {
                 Effect::FindMainPid { unit, .. } => format!("{unit} find main pid"),
                 Effect::JobFinished { job, result } => format!("{} {} {result}", job.unit, job.ty),
                 Effect::Log(line) => format!("log {line}"),
+                Effect::FdStore { unit, op } => format!("{unit} fd store {op:?}"),
                 Effect::JobTimer { job, at } => {
                     format!(
                         "job {job} timer {}",

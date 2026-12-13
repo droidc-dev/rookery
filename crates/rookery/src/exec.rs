@@ -13,7 +13,8 @@
 //! 1. the manager's environment block (`DefaultEnvironment=`, `systemctl set-environment`), with
 //!    `$PATH` set to [`DEFAULT_PATH`] if the block has none;
 //! 2. what the manager sets itself: `$INVOCATION_ID`, `$MANAGERPID` (user manager only),
-//!    `$NOTIFY_SOCKET` (unless `NotifyAccess=none`), `$MAINPID` (control processes, once known), and
+//!    `$NOTIFY_SOCKET` (unless `NotifyAccess=none`), `$LISTEN_PID`, `$LISTEN_FDS` and
+//!    `$LISTEN_FDNAMES` (with descriptors to pass on, [`spawn_with_fds`]), `$MAINPID` (control processes, once known), and
 //!    `$SERVICE_RESULT`, `$EXIT_CODE`, `$EXIT_STATUS` for `ExecStop=` and `ExecStopPost=`;
 //! 3. `PassEnvironment=`, from the manager's own process environment;
 //! 4. `Environment=`;
@@ -27,15 +28,23 @@
 //! its start with `Result=resources` here, where systemd lets the start succeed and the service
 //! then fail with exit status 203.
 //!
+//! Descriptors are passed on from fd 3 (`sd_listen_fds(3)`): the stored ones of `FDSTORE=1`
+//! ([`crate::fdstore`]) for `ExecStart=` only, as in systemd, and later the sockets of socket
+//! activation, which will share this.
+//!
 //! Not here yet: `$SYSTEMD_EXEC_PID` (the process's own pid, which `Command` can't put in the
 //! environment it fixes before forking), `StandardOutput=journal` (the journal stand-in isn't wired
 //! to the manager, so journal output goes to the manager's own stdout and stderr), `tty`, `socket`
 //! and `fd:` streams (also the manager's, with a notice), `ExecSearchPath=`, and `User=`/`Group=`
 //! (`docs/design/systemd-standin.md`, "Decisions": units run as the app uid).
 
+use std::ffi::CString;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
+use std::mem::ManuallyDrop;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::raw::c_char;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -81,6 +90,9 @@ pub struct ExecContext {
     pub main_pid: Option<u32>,
     /// For `ExecStop=` and `ExecStopPost=`: how the service ended.
     pub stop: Option<StopFacts>,
+    /// The names of the descriptors passed on from fd 3 (`$LISTEN_FDNAMES`; their number is
+    /// `$LISTEN_FDS`). The descriptors themselves go to [`spawn_with_fds`], in the same order.
+    pub listen_fds: Vec<String>,
     /// The user's home, for `WorkingDirectory=~` and the user manager's default directory.
     pub home: Option<PathBuf>,
     /// The user's shell, for the `|` prefix. `/bin/sh` if `None`.
@@ -266,6 +278,11 @@ fn environment(
         if let Some(socket) = &ctx.notify_socket {
             set(&mut env, "NOTIFY_SOCKET", socket.display().to_string());
         }
+    }
+    if !ctx.listen_fds.is_empty() {
+        // `$LISTEN_PID` is the process's own pid, which [`spawn_with_fds`] sets in the child.
+        set(&mut env, "LISTEN_FDS", ctx.listen_fds.len().to_string());
+        set(&mut env, "LISTEN_FDNAMES", ctx.listen_fds.join(":"));
     }
     if let Some(pid) = ctx.main_pid {
         set(&mut env, "MAINPID", pid.to_string());
@@ -596,6 +613,140 @@ fn streams(plan: &ExecPlan) -> io::Result<(StdStdio, StdStdio, StdStdio)> {
 ///
 /// Opening a standard stream's file, or the fork or `execve`, failing.
 pub fn spawn(plan: &ExecPlan) -> io::Result<u32> {
+    spawn_with_fds(plan, &[])
+}
+
+/// Room for `LISTEN_PID=`, the largest pid (ten digits) and the terminating NUL.
+const LISTEN_PID_LEN: usize = 32;
+
+/// What the child needs to pass descriptors on, all allocated before the fork.
+struct Inherit {
+    /// The sources, as raw numbers; the child moves each to fd 3 + its index.
+    fds: Vec<i32>,
+    /// Where the sources are first copied to, out of the way of the targets.
+    scratch: Vec<i32>,
+    /// Owns the strings `envp` points to.
+    #[allow(dead_code)]
+    env: Vec<CString>,
+    /// The environment block: `env`'s strings, then `$LISTEN_PID`'s buffer, then null.
+    envp: Vec<*const c_char>,
+    listen_pid: Vec<u8>,
+}
+
+// SAFETY: the pointers in `envp` point into `env` and `listen_pid`, which move together with it.
+unsafe impl Send for Inherit {}
+// SAFETY: as above; nothing shares an `Inherit` between threads, the closure only needs the bound.
+unsafe impl Sync for Inherit {}
+
+extern "C" {
+    static mut environ: *const *const c_char;
+}
+
+/// The first number the sources are copied to: past the targets, fd 3 up to `count` of them.
+fn scratch_base(count: usize) -> i32 {
+    i32::try_from(count).unwrap_or(i32::MAX).saturating_add(3)
+}
+
+/// Opens `/dev/null` (close-on-exec) on each of the numbers in `range` that is free.
+fn reserve(range: std::ops::Range<i32>) -> io::Result<Vec<OwnedFd>> {
+    let null = File::open("/dev/null")?;
+    let mut reserved = Vec::new();
+    for target in range {
+        // SAFETY: only asks whether the number is open; nothing is read through it.
+        let free = rustix::io::fcntl_getfd(unsafe { BorrowedFd::borrow_raw(target) })
+            .is_err_and(|e| e == rustix::io::Errno::BADF);
+        if free {
+            reserved.push(rustix::io::fcntl_dupfd_cloexec(&null, target)?);
+        }
+    }
+    Ok(reserved)
+}
+
+impl Inherit {
+    fn new(plan: &ExecPlan, fds: &[BorrowedFd<'_>]) -> io::Result<Inherit> {
+        let mut env = Vec::new();
+        for (k, v) in plan.environment.iter().filter(|(k, _)| k != "LISTEN_PID") {
+            env.push(CString::new(format!("{k}={v}")).map_err(io::Error::other)?);
+        }
+        let mut listen_pid = vec![0u8; LISTEN_PID_LEN];
+        listen_pid[.."LISTEN_PID=".len()].copy_from_slice(b"LISTEN_PID=");
+        let mut envp: Vec<*const c_char> = env.iter().map(|e| e.as_ptr()).collect();
+        envp.push(listen_pid.as_ptr().cast());
+        envp.push(std::ptr::null());
+        Ok(Inherit {
+            fds: fds.iter().map(AsRawFd::as_raw_fd).collect(),
+            scratch: vec![-1; fds.len()],
+            env,
+            envp,
+            listen_pid,
+        })
+    }
+
+    /// Runs in the child, between fork and exec: only async-signal-safe calls, no allocation.
+    fn apply(&mut self) -> io::Result<()> {
+        // `$LISTEN_PID` is this process's pid, which only the child knows. `std` sets the
+        // environment of a `Command` after these closures have run, so a `Command` whose
+        // environment was never touched is used and `environ` is set here: `execvp` takes it.
+        let mut pid = rustix::process::getpid()
+            .as_raw_nonzero()
+            .get()
+            .unsigned_abs();
+        let mut digits = [0u8; 10];
+        let mut n = 0;
+        loop {
+            digits[n] = b'0' + u8::try_from(pid % 10).unwrap_or(0);
+            pid /= 10;
+            n += 1;
+            if pid == 0 {
+                break;
+            }
+        }
+        let start = "LISTEN_PID=".len();
+        for (slot, digit) in self.listen_pid[start..]
+            .iter_mut()
+            .zip(digits[..n].iter().rev())
+        {
+            *slot = *digit;
+        }
+        self.listen_pid[start + n] = 0;
+        // First out of the way of the targets (the sources may sit on them), closing on exec, then
+        // into place: `dup2` onto the target clears close-on-exec, which a descriptor sent over a
+        // socket has set (and `dup2` onto itself would keep).
+        let base = scratch_base(self.fds.len());
+        for (src, tmp) in self.fds.iter().zip(self.scratch.iter_mut()) {
+            // SAFETY: the source is open in the parent and so here, and outlives this call.
+            let src = unsafe { BorrowedFd::borrow_raw(*src) };
+            *tmp = rustix::io::fcntl_dupfd_cloexec(src, base)?.into_raw_fd();
+        }
+        for (i, tmp) in self.scratch.iter().enumerate() {
+            let target = 3 + i32::try_from(i).unwrap_or(0);
+            // SAFETY: `tmp` was opened just above. The target is wrapped only for the call and
+            // never dropped: `dup2` replaces what it holds and whatever the number was stays open.
+            let (tmp, mut target) = unsafe {
+                (
+                    OwnedFd::from_raw_fd(*tmp),
+                    ManuallyDrop::new(OwnedFd::from_raw_fd(target)),
+                )
+            };
+            rustix::io::dup2(&tmp, &mut target)?;
+            // The copy goes with the exec.
+            std::mem::forget(tmp);
+        }
+        // SAFETY: the child is single-threaded, and `envp` is null-terminated and lives as long as
+        // the closure that owns it.
+        unsafe { environ = self.envp.as_ptr() };
+        Ok(())
+    }
+}
+
+/// Like [`spawn`], passing `fds` on as fd 3, 4, ... and `$LISTEN_PID`, which with `$LISTEN_FDS`
+/// and `$LISTEN_FDNAMES` (set by [`plan`] from [`ExecContext::listen_fds`]) is what
+/// `sd_listen_fds(3)` reads. `fds` are as many descriptors as there are names.
+///
+/// # Errors
+///
+/// As [`spawn`].
+pub fn spawn_with_fds(plan: &ExecPlan, fds: &[BorrowedFd<'_>]) -> io::Result<u32> {
     let (stdin, stdout, stderr) = streams(plan)?;
     let mut cmd = Command::new(&plan.program);
     let mut argv = plan.argv.iter();
@@ -603,27 +754,42 @@ pub fn spawn(plan: &ExecPlan) -> io::Result<u32> {
         cmd.arg0(argv0);
     }
     cmd.args(argv)
-        .env_clear()
-        .envs(plan.environment.iter().map(|(k, v)| (k, v)))
         .current_dir(&plan.working_directory)
         .stdin(stdin)
         .stdout(stdout)
         .stderr(stderr);
+    // The numbers the child puts descriptors on, kept free here until it has forked: `std`'s pipe
+    // that reports a failed `execve` is on a free number, and would be overwritten if it were one
+    // of them (the child would then write the error into a service's descriptor).
+    let mut reserved = Vec::new();
+    let mut inherit = None;
+    if fds.is_empty() {
+        cmd.env_clear()
+            .envs(plan.environment.iter().map(|(k, v)| (k, v)));
+    } else {
+        reserved = reserve(3..scratch_base(fds.len()))?;
+        inherit = Some(Inherit::new(plan, fds)?);
+    }
     let no_new_privileges = plan.no_new_privileges;
     // SAFETY: the closure runs in the child between fork and exec, where only async-signal-safe
-    // calls are allowed. It makes two system calls through rustix, which neither allocates nor
-    // takes locks, and touches no state but a copied `bool`.
+    // calls are allowed. It makes system calls through rustix, which neither allocates nor takes
+    // locks, and touches no state but a copied `bool` and what `Inherit::apply` is documented to.
     unsafe {
         cmd.pre_exec(move || {
             rustix::process::setsid()?;
             if no_new_privileges {
                 rustix::thread::set_no_new_privs(true)?;
             }
+            if let Some(inherit) = inherit.as_mut() {
+                inherit.apply()?;
+            }
             Ok(())
         });
     }
     // Dropping the `Child` neither waits for nor kills it; the tracker reaps it by pid.
-    Ok(cmd.spawn()?.id())
+    let pid = cmd.spawn()?.id();
+    drop(reserved);
+    Ok(pid)
 }
 
 #[cfg(test)]
@@ -634,6 +800,7 @@ mod tests {
     use crate::specifier::SpecContext;
     use crate::Loader;
     use crate::SearchPath;
+    use std::os::fd::AsFd;
 
     fn config(settings: &str) -> ServiceConfig {
         let dir = TempDir::new();
@@ -654,6 +821,7 @@ mod tests {
             manager_pid: 1,
             invocation_id: "0123456789abcdef0123456789abcdef".into(),
             notify_socket: Some("/run/systemd/notify".into()),
+            listen_fds: Vec::new(),
             main_pid: None,
             stop: None,
             home: None,
@@ -1018,5 +1186,113 @@ mod tests {
         let pid = spawn(&plan(&c, &c.exec_start[0], &ctx()).unwrap()).unwrap();
         assert_eq!(wait(pid).exit_status(), Some(0));
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "from the file\n");
+    }
+
+    #[test]
+    fn only_free_numbers_are_reserved() {
+        // Far from what a test runner has open.
+        let null = File::open("/dev/null").unwrap();
+        let taken = rustix::io::fcntl_dupfd_cloexec(&null, 901).unwrap();
+        assert_eq!(taken.as_raw_fd(), 901);
+        let reserved = reserve(900..903).unwrap();
+        let numbers: Vec<i32> = reserved.iter().map(AsRawFd::as_raw_fd).collect();
+        assert_eq!(numbers, [900, 902]);
+    }
+
+    #[test]
+    fn copies_go_past_the_targets() {
+        assert_eq!(scratch_base(0), 3);
+        assert_eq!(scratch_base(2), 5);
+    }
+
+    #[test]
+    fn descriptors_to_pass_on_are_named_in_the_environment() {
+        let mut c = ctx();
+        let env = env_of("ExecStart=/bin/true\n", &c);
+        assert!(!env.iter().any(|(k, _)| k.starts_with("LISTEN_")));
+        c.listen_fds = vec!["stored".into(), "db".into()];
+        let env = env_of("ExecStart=/bin/true\n", &c);
+        assert!(env.contains(&("LISTEN_FDS".into(), "2".into())));
+        assert!(env.contains(&("LISTEN_FDNAMES".into(), "stored:db".into())));
+        // `$LISTEN_PID` is the child's own.
+        assert!(!env.iter().any(|(k, _)| k == "LISTEN_PID"));
+    }
+
+    /// A file holding `text`, open for reading and writing.
+    fn open_file(dir: &TempDir, name: &str, text: &str) -> OwnedFd {
+        OwnedFd::from(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.write(name, text))
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn passed_on_descriptors_are_fd_3_on_and_listen_pid_is_the_childs() {
+        let t = TempDir::new();
+        let out = t.path().join("out");
+        // Sources whose numbers are likely among the targets', and received close-on-exec as
+        // `std` opens them.
+        let a = open_file(&t, "a", "alpha");
+        let b = open_file(&t, "b", "beta");
+        let mut cx = ctx();
+        cx.listen_fds = vec!["first".into(), "second".into()];
+        if cfg!(target_os = "android") {
+            cx.manager_environment = pairs(&[("PATH", "/system/bin:/system/xbin")]);
+        }
+        let c = config(&format!(
+            "StandardOutput=file:{}\nExecStart=/bin/sh -c 'echo \"$LISTEN_PID $$$$ $LISTEN_FDS $LISTEN_FDNAMES\"; for n in 3 4 5; do readlink /proc/$$$$/fd/$$n || echo none; done'\n",
+            out.display()
+        ));
+        let p = plan(&c, &c.exec_start[0], &cx).unwrap();
+        // Swapped, so that each source sits on the other's target when they are low.
+        let pid = spawn_with_fds(&p, &[b.as_fd(), a.as_fd()]).unwrap();
+        assert_eq!(wait(pid).exit_status(), Some(0));
+        let text = std::fs::read_to_string(&out).unwrap();
+        let mut lines = text.lines();
+        let first: Vec<&str> = lines.next().unwrap().split(' ').collect();
+        assert_eq!(first[0], pid.to_string());
+        assert_eq!(first[0], first[1]);
+        assert_eq!(&first[2..], ["2", "first:second"]);
+        // Where fd 3, 4 and 5 lead (not read: whatever the test runner left open on them might
+        // never end).
+        let dir = t.path().canonicalize().unwrap();
+        let (b_path, a_path) = (dir.join("b"), dir.join("a"));
+        let leads: Vec<&str> = lines.collect();
+        assert_eq!(
+            leads[..2],
+            [b_path.to_str().unwrap(), a_path.to_str().unwrap()]
+        );
+        // Nothing of ours is left on the next number.
+        assert!(!leads[2].starts_with(dir.to_str().unwrap()), "{leads:?}");
+    }
+
+    #[test]
+    fn a_failed_exec_with_descriptors_does_not_write_into_them() {
+        let t = TempDir::new();
+        // Enough of them to cover the numbers `std`'s pipe, which reports a failed `execve`,
+        // takes: it is opened after the standard streams, so it is not on the first free numbers.
+        // Sources out of the way, so that those numbers are free here.
+        let names: Vec<String> = (0..12).map(|i| format!("f{i}")).collect();
+        let files: Vec<OwnedFd> = names
+            .iter()
+            .map(|name| {
+                let low = open_file(&t, name, "");
+                rustix::io::fcntl_dupfd_cloexec(&low, 100).unwrap()
+            })
+            .collect();
+        let mut cx = ctx();
+        cx.listen_fds = names.clone();
+        let c = config("ExecStart=/nonexistent/program\n");
+        let p = plan(&c, &c.exec_start[0], &cx).unwrap();
+        let borrowed: Vec<_> = files.iter().map(AsFd::as_fd).collect();
+        let err = spawn_with_fds(&p, &borrowed).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        // The pipe must not be one of the targets.
+        for name in &names {
+            assert_eq!(std::fs::metadata(t.path().join(name)).unwrap().len(), 0);
+        }
     }
 }

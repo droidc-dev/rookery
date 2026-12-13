@@ -25,8 +25,10 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::limits::StartCounter;
-use crate::notify::Notification;
-use crate::service::{ExecCommand, ExitCause, KillMode, NotifyAccess, ServiceConfig, ServiceType};
+use crate::notify::{self, Notification};
+use crate::service::{
+    ExecCommand, ExitCause, FdStorePreserve, KillMode, NotifyAccess, ServiceConfig, ServiceType,
+};
 
 const SIGCONT: i32 = 18;
 const SIGHUP: i32 = 1;
@@ -214,6 +216,20 @@ pub enum Action {
     FindMainPid,
     /// The current start or stop job ended.
     JobFinished(JobResult),
+    FdStore(FdStoreOp),
+}
+
+/// What to do with the service's descriptor store ([`crate::fdstore::FdStore`]), which the runner
+/// keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FdStoreOp {
+    /// `FDSTORE=1`: store the descriptors that came with the message, under `name`
+    /// (`FDNAME=`, or `stored`); `poll` is false for `FDPOLL=0`.
+    Store { name: String, poll: bool },
+    /// `FDSTOREREMOVE=1` with `FDNAME=`: drop the descriptors stored under `name`.
+    Remove { name: String },
+    /// The service went down and `FileDescriptorStorePreserve=` doesn't keep them.
+    Release,
 }
 
 /// What a `Type=notify-reload` service said while its `ExecReload=` commands ran.
@@ -441,6 +457,7 @@ impl Service {
             SubState::AutoRestart => {
                 self.set_deadline(None);
                 self.state = SubState::Dead;
+                self.release_fd_store(false);
                 self.finish_job(JobResult::Done);
             }
             SubState::Condition | SubState::StartPre | SubState::Start | SubState::StartPost => {
@@ -732,6 +749,7 @@ impl Service {
         if let Some(status) = &notification.status {
             self.status = Some(status.clone());
         }
+        self.notify_fd_store(notification);
         if let Some(pid) = notification.main_pid {
             let up = matches!(
                 self.state,
@@ -776,6 +794,47 @@ impl Service {
             }
         }
         self.take()
+    }
+
+    /// `FDSTORE=1` and `FDSTOREREMOVE=1` (`sd_notify(3)`), from a sender that may notify. An
+    /// invalid `FDNAME=` is ignored for a store (it is called `stored`) and makes a removal
+    /// do nothing, as in systemd. With `FileDescriptorStoreMax=0` nothing is stored.
+    fn notify_fd_store(&mut self, notification: &Notification) {
+        let name = notification
+            .fdname
+            .as_deref()
+            .filter(|n| notify::fd_name_is_valid(n));
+        if notification.fdstore && self.config.fd_store_max > 0 {
+            self.actions.push(Action::FdStore(FdStoreOp::Store {
+                name: name.unwrap_or(notify::DEFAULT_FD_NAME).to_string(),
+                poll: !notification.fdpoll_off,
+            }));
+        }
+        if notification.fdstore_remove {
+            if let Some(name) = name {
+                self.actions.push(Action::FdStore(FdStoreOp::Remove {
+                    name: name.to_string(),
+                }));
+            }
+        }
+    }
+
+    /// The service is down for good, or on its way through a restart: releases the descriptor
+    /// store (if the service has one) unless `FileDescriptorStorePreserve=` keeps it. `restarting`: a restart job or
+    /// `Restart=` goes on to start it again.
+    fn release_fd_store(&mut self, restarting: bool) {
+        let release = match self.config.fd_store_preserve {
+            FdStorePreserve::No => true,
+            FdStorePreserve::Yes => false,
+            FdStorePreserve::Restart => !restarting,
+        };
+        let already = matches!(
+            self.actions.last(),
+            Some(Action::FdStore(FdStoreOp::Release))
+        );
+        if release && !already && self.config.fd_store_max > 0 {
+            self.actions.push(Action::FdStore(FdStoreOp::Release));
+        }
     }
 
     /// The timer from the last [`Action::Timer`] fired. Early calls are ignored.
@@ -880,6 +939,7 @@ impl Service {
             self.state = SubState::Failed;
             self.restarting = false;
             self.set_deadline(None);
+            self.release_fd_store(false);
             self.finish_job(JobResult::Failed);
             return;
         }
@@ -1305,6 +1365,7 @@ impl Service {
         // A start job waited for this stop: it starts now, rather than the service restarting
         // on its own or staying down.
         if std::mem::take(&mut self.start_queued) {
+            self.release_fd_store(true);
             self.passed_down = Some(if self.result == ServiceResult::Success {
                 ActiveState::Inactive
             } else {
@@ -1315,6 +1376,7 @@ impl Service {
         }
         let failed = self.result != ServiceResult::Success;
         let restart = self.should_restart();
+        self.release_fd_store(restart);
         self.set_deadline(restart.then(|| now + self.config.restart_sec));
         self.state = if restart {
             SubState::AutoRestart
@@ -1430,6 +1492,11 @@ mod tests {
                     Action::Timer(None) => "timer off".into(),
                     Action::FindMainPid => "find main pid".into(),
                     Action::JobFinished(r) => format!("job {r:?}"),
+                    Action::FdStore(FdStoreOp::Store { name, poll }) => {
+                        format!("fd store {name}{}", if poll { "" } else { " (no poll)" })
+                    }
+                    Action::FdStore(FdStoreOp::Remove { name }) => format!("fd remove {name}"),
+                    Action::FdStore(FdStoreOp::Release) => "fd release".into(),
                 })
                 .collect()
         }
@@ -2783,5 +2850,148 @@ mod tests {
         let mut t = service("ExecStart=/bin/main\n");
         t.start();
         assert_eq!(t.spawned(Role::Main, 100), ["timer off", "job Done"]);
+    }
+
+    #[test]
+    fn fd_store_messages_become_store_actions_for_senders_that_may_notify() {
+        let mut t = service("Type=notify\nExecStart=/bin/main\nFileDescriptorStoreMax=4\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        assert_eq!(t.notify(100, "FDSTORE=1"), ["fd store stored"]);
+        assert_eq!(t.notify(100, "FDSTORE=1\nFDNAME=db"), ["fd store db"]);
+        assert_eq!(
+            t.notify(100, "FDSTORE=1\nFDNAME=db\nFDPOLL=0"),
+            ["fd store db (no poll)"]
+        );
+        // An invalid name is ignored: the descriptor is called `stored`.
+        assert_eq!(t.notify(100, "FDSTORE=1\nFDNAME=a:b"), ["fd store stored"]);
+        assert_eq!(
+            t.notify(100, "FDSTOREREMOVE=1\nFDNAME=db"),
+            ["fd remove db"]
+        );
+        // Removal needs a valid name; a store flag needs the value 1.
+        assert_eq!(t.notify(100, "FDSTOREREMOVE=1"), [] as [String; 0]);
+        assert_eq!(
+            t.notify(100, "FDSTOREREMOVE=1\nFDNAME=a:b"),
+            [] as [String; 0]
+        );
+        assert_eq!(t.notify(100, "FDSTORE=0"), [] as [String; 0]);
+        assert_eq!(
+            t.notify(100, "FDSTORE=1\nFDSTOREREMOVE=1\nFDNAME=x"),
+            ["fd store x", "fd remove x"]
+        );
+        // NotifyAccess=main: another process of the service isn't heard.
+        assert_eq!(t.notify(150, "FDSTORE=1"), [] as [String; 0]);
+
+        // No limit, nothing to store.
+        let mut t = service("Type=notify\nExecStart=/bin/main\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        assert_eq!(t.notify(100, "FDSTORE=1"), [] as [String; 0]);
+    }
+
+    /// Whether going down some way released the store, for `FileDescriptorStorePreserve=`
+    /// `preserve`: on a stop, a restart, a crash that `Restart=on-failure` restarts, and a stop
+    /// while that restart waits.
+    fn releases(preserve: &str) -> [bool; 4] {
+        let settings = |extra: &str| {
+            format!(
+                "ExecStart=/bin/main\nFileDescriptorStoreMax=2\nFileDescriptorStorePreserve={preserve}\n{extra}"
+            )
+        };
+        let released = |actions: Vec<String>| actions.iter().any(|a| a == "fd release");
+        let mut seen = Vec::new();
+        for how in 0..4 {
+            let mut t = service(&settings(if how >= 2 {
+                "Restart=on-failure\n"
+            } else {
+                ""
+            }));
+            t.start();
+            t.spawned(Role::Main, 100);
+            let mut actions = Vec::new();
+            match how {
+                0 => {
+                    actions.extend(t.stop());
+                    actions.extend(t.exit(100, 0));
+                    actions.extend(t.gone());
+                    assert_eq!(t.state(), "dead");
+                }
+                1 => {
+                    let a = t.service.restart(t.now);
+                    actions.extend(t.show(a));
+                    actions.extend(t.exit(100, 0));
+                    actions.extend(t.gone());
+                    assert_eq!(t.state(), "start");
+                }
+                _ => {
+                    actions.extend(t.exit(100, 1));
+                    actions.extend(t.gone());
+                    assert_eq!(t.state(), "auto-restart");
+                    if how == 3 {
+                        actions.extend(t.stop());
+                        assert_eq!(t.state(), "dead");
+                    }
+                }
+            }
+            seen.push(released(actions));
+        }
+        [seen[0], seen[1], seen[2], seen[3]]
+    }
+
+    #[test]
+    fn the_store_is_released_as_the_preserve_mode_says() {
+        // Stop, restart job, automatic restart, stop during an automatic restart's wait.
+        assert_eq!(releases("no"), [true, true, true, true]);
+        assert_eq!(releases("restart"), [true, false, false, true]);
+        assert_eq!(releases("yes"), [false, false, false, false]);
+    }
+
+    #[test]
+    fn a_failure_releases_the_store_unless_preserve_is_yes_and_so_does_a_refused_start() {
+        let run = |preserve: &str| {
+            let mut t = service(&format!(
+                "ExecStart=/bin/main\nFileDescriptorStoreMax=1\nFileDescriptorStorePreserve={preserve}\n"
+            ));
+            t.start();
+            t.spawned(Role::Main, 100);
+            let mut actions = t.exit(100, 1);
+            actions.extend(t.gone());
+            assert_eq!(t.state(), "failed");
+            actions.iter().any(|a| a == "fd release")
+        };
+        assert!(run("restart"));
+        assert!(run("no"));
+        assert!(!run("yes"));
+
+        // A restart refused by the start limit is a failure too, whatever the mode.
+        let settings = |preserve: &str| {
+            format!("ExecStart=/bin/main\nRestart=always\nStartLimitBurst=1\nStartLimitInterval=10\nFileDescriptorStoreMax=1\nFileDescriptorStorePreserve={preserve}\n")
+        };
+        for (preserve, released) in [("restart", true), ("yes", false)] {
+            let mut t = service(&settings(preserve));
+            t.start();
+            t.spawned(Role::Main, 100);
+            t.exit(100, 1);
+            t.gone();
+            assert_eq!(t.state(), "auto-restart");
+            assert_eq!(
+                t.timer(0.2).iter().any(|a| a == "fd release"),
+                released,
+                "{preserve}"
+            );
+            assert_eq!(t.state(), "failed");
+        }
+    }
+
+    #[test]
+    fn a_service_without_a_store_never_asks_to_release_one() {
+        let mut t = service("ExecStart=/bin/main\n");
+        t.start();
+        t.spawned(Role::Main, 100);
+        let mut actions = t.stop();
+        actions.extend(t.exit(100, 0));
+        actions.extend(t.gone());
+        assert!(!actions.iter().any(|a| a.starts_with("fd ")), "{actions:?}");
     }
 }

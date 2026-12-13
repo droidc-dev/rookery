@@ -179,8 +179,14 @@ From the image's unit search path (`/etc/systemd/system`, `/run/systemd/system`,
   `container` with `container=droidc`, as the container interface says, cited systemd.io
   CONTAINER_INTERFACE), `ConditionKernelCommandLine` (empty), `ConditionFirstBoot`, `ConditionNeedsUpdate`.
 - Protocols: `sd_notify` on `$NOTIFY_SOCKET` (`READY=1`, `RELOADING=1`, `STOPPING=1`, `STATUS=`,
-  `MAINPID=`, `EXTEND_TIMEOUT_USEC=`, `FDSTORE=` accepted), `NotifyAccess=`, `$INVOCATION_ID`,
+  `MAINPID=`, `EXTEND_TIMEOUT_USEC=`), `NotifyAccess=`, `$INVOCATION_ID`,
   `$MANAGERPID`, `$SYSTEMD_EXEC_PID`.
+- The file descriptor store: `FDSTORE=1` with `FDNAME=` and `FDPOLL=0`, `FDSTOREREMOVE=1`,
+  `FileDescriptorStoreMax=` and `FileDescriptorStorePreserve=`; the descriptors reach the next
+  `ExecStart=` as `$LISTEN_PID`, `$LISTEN_FDS` and `$LISTEN_FDNAMES` from fd 3: the newest message's descriptors first, in the order they were sent
+  (systemd lists those of one message in no defined order). `FileDescriptorStoreMax=` makes
+  `NotifyAccess=main` the default, as in systemd. Not yet: the
+  `dead-resources-pinned` sub-state systemd shows for `Preserve=yes`, and keeping such a unit loaded.
 - Generators: run the image's generators (`/usr/lib/systemd/system-generators`, user ones) into
   `/run/systemd/generator*`, as systemd does; skip and log those that need what Android won't give.
 

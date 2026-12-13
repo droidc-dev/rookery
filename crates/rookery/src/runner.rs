@@ -11,11 +11,16 @@
 //! runner doesn't make it on its own. It never waits for children it didn't start.
 //!
 //! Not here yet: `Type=dbus` readiness (nothing in this crate watches the bus; the manager that does
-//! calls [`Runner::bus_name_acquired`]), file descriptors sent with `FDSTORE=1` (closed), and
-//! `systemd1` on D-Bus.
+//! calls [`Runner::bus_name_acquired`]) and `systemd1` on D-Bus.
+//!
+//! Descriptors sent with `FDSTORE=1` are kept per unit in an [`FdStore`], as far as
+//! `FileDescriptorStoreMax=` allows, and passed on to the unit's `ExecStart=` as `$LISTEN_FDS`
+//! from fd 3; the lifecycle decides what is stored and when the store is released
+//! ([`FdStoreOp`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read as _};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -26,9 +31,10 @@ use rustix::fs::OFlags;
 use crate::condition::Host;
 use crate::exec::{self, ExecContext};
 use crate::executor::{Effect, Executor, JobInfo, JobResult, KillTarget};
+use crate::fdstore::FdStore;
 use crate::graph::DependencyGraph;
 use crate::job::{JobMode, JobType, Transaction, TransactionError};
-use crate::lifecycle::SubState;
+use crate::lifecycle::{FdStoreOp, Role, SubState};
 use crate::name::UnitName;
 use crate::notify::NotifySocket;
 use crate::paths::Scope;
@@ -80,6 +86,10 @@ pub struct Runner {
     home: Option<PathBuf>,
     shell: Option<String>,
     invocations: BTreeMap<UnitName, String>,
+    /// The descriptors stored for each unit.
+    fd_stores: BTreeMap<UnitName, FdStore>,
+    /// The descriptors of the notification being handled, for an [`FdStoreOp::Store`].
+    incoming: Vec<OwnedFd>,
     timers: BTreeMap<UnitName, Instant>,
     /// Job timeouts, by job id.
     job_timers: BTreeMap<u32, Instant>,
@@ -119,6 +129,8 @@ impl Runner {
             home: config.home,
             shell: config.shell,
             invocations: BTreeMap::new(),
+            fd_stores: BTreeMap::new(),
+            incoming: Vec::new(),
             timers: BTreeMap::new(),
             job_timers: BTreeMap::new(),
             pid_waits: BTreeMap::new(),
@@ -146,6 +158,19 @@ impl Runner {
     #[must_use]
     pub fn invocation_id(&self, unit: &UnitName) -> Option<&str> {
         self.invocations.get(unit).map(String::as_str)
+    }
+
+    /// The names of the descriptors stored for `unit`, in the order they are passed on.
+    #[must_use]
+    pub fn fd_store_names(&self, unit: &UnitName) -> Vec<String> {
+        self.fd_stores
+            .get(unit)
+            .map_or_else(Vec::new, FdStore::names)
+    }
+
+    /// Releases the descriptors stored for `unit` (`systemctl clean --what=fdstore`).
+    pub fn release_fd_store(&mut self, unit: &UnitName) {
+        self.fd_stores.remove(unit);
     }
 
     /// Plans a `ty` job on `unit` in `mode` and queues it, starting what can start.
@@ -208,6 +233,8 @@ impl Runner {
             wait = wait.min(TICK);
         }
         self.wait(wait);
+        // First: what a spawn below passes on must not hold a descriptor that hung up already.
+        self.handle_fd_hangups();
         self.handle_processes();
         self.retry_pid_files();
         self.handle_notifications();
@@ -222,6 +249,14 @@ impl Runner {
             .collect();
         if let Some(socket) = &self.notify {
             fds.push(PollFd::new(socket, PollFlags::IN));
+        }
+        // A stored descriptor whose peer hangs up wakes the wait; no events asked for.
+        for store in self.fd_stores.values() {
+            fds.extend(
+                store
+                    .pollable()
+                    .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::empty())),
+            );
         }
         let timeout = Timespec::try_from(timeout).ok();
         // Interrupted or failed: the caller polls again anyway.
@@ -285,6 +320,18 @@ impl Runner {
         }
     }
 
+    /// Drops stored descriptors whose peer hung up.
+    fn handle_fd_hangups(&mut self) {
+        let mut lines = Vec::new();
+        for (unit, store) in &mut self.fd_stores {
+            for name in store.drop_hung_up() {
+                lines.push(format!("{unit}: stored descriptor {name} hung up, dropped"));
+            }
+        }
+        self.fd_stores.retain(|_, store| !store.is_empty());
+        self.log.extend(lines);
+    }
+
     fn handle_notifications(&mut self) {
         loop {
             let Some(socket) = &self.notify else { return };
@@ -305,6 +352,7 @@ impl Runner {
             };
             let tracker = &self.tracker;
             let in_service = |p: u32| tracker.unit_of(p) == Some(&unit);
+            self.incoming = received.fds;
             let effects = self.executor.notify(
                 &unit,
                 pid,
@@ -313,6 +361,8 @@ impl Runner {
                 Instant::now(),
             );
             self.apply(effects);
+            // What nobody stored is closed, which is all `BARRIER=1` waits for.
+            self.incoming.clear();
         }
     }
 
@@ -367,11 +417,22 @@ impl Runner {
                     main_pid,
                     stop,
                 } => {
+                    if role == Role::Main {
+                        // Not a descriptor that hung up since the last step.
+                        self.handle_fd_hangups();
+                    }
                     let Some(service) = self.executor.service(&unit) else {
                         continue;
                     };
                     let invocation_id = self.invocations.get(&unit).cloned().unwrap_or_default();
+                    // Only `ExecStart=` gets the stored descriptors, as in systemd.
+                    let listen_fds = if role == Role::Main {
+                        self.fd_store_names(&unit)
+                    } else {
+                        Vec::new()
+                    };
                     let ctx = ExecContext {
+                        listen_fds,
                         scope: self.scope,
                         manager_environment: self.manager_environment.clone(),
                         process_environment: self.process_environment.clone(),
@@ -389,7 +450,13 @@ impl Runner {
                             for notice in &plan.notices {
                                 self.log.push(format!("{unit}: {notice}"));
                             }
-                            exec::spawn(&plan)
+                            let fds: Vec<_> = self
+                                .fd_stores
+                                .get(&unit)
+                                .filter(|_| !ctx.listen_fds.is_empty())
+                                .map(|store| store.fds().collect())
+                                .unwrap_or_default();
+                            exec::spawn_with_fds(&plan, &fds)
                                 .map_err(|e| format!("{}: {e}", plan.program.display()))
                         });
                     match spawned {
@@ -404,6 +471,10 @@ impl Runner {
                             self.executor.spawn_failed(&unit, role, now)
                         }
                     }
+                }
+                Effect::FdStore { unit, op } => {
+                    self.fd_store(unit, op);
+                    continue;
                 }
                 Effect::Kill {
                     unit,
@@ -459,6 +530,43 @@ impl Runner {
                 }
             };
             queue.extend(more);
+        }
+    }
+
+    fn fd_store(&mut self, unit: UnitName, op: FdStoreOp) {
+        match op {
+            FdStoreOp::Store { name, poll } => {
+                let fds = std::mem::take(&mut self.incoming);
+                let max = self
+                    .executor
+                    .service(&unit)
+                    .map_or(0, |s| s.config().fd_store_max);
+                let refused = self
+                    .fd_stores
+                    .entry(unit.clone())
+                    .or_default()
+                    .add(fds, &name, poll, max);
+                if refused > 0 {
+                    self.log.push(format!(
+                        "{unit}: not storing {refused} descriptor(s) named {name}: \
+                         FileDescriptorStoreMax={max} reached, or already stored"
+                    ));
+                }
+                if self.fd_stores.get(&unit).is_some_and(FdStore::is_empty) {
+                    self.fd_stores.remove(&unit);
+                }
+            }
+            FdStoreOp::Remove { name } => {
+                if let Some(store) = self.fd_stores.get_mut(&unit) {
+                    store.remove(&name);
+                    if store.is_empty() {
+                        self.fd_stores.remove(&unit);
+                    }
+                }
+            }
+            FdStoreOp::Release => {
+                self.fd_stores.remove(&unit);
+            }
         }
     }
 
