@@ -39,6 +39,17 @@ use crate::track::Tracker;
 /// are noticed.
 pub const TICK: Duration = Duration::from_millis(100);
 
+/// Where a unit's look for its `PIDFile=` stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PidWait {
+    /// The first look found nothing of the unit left, in this step.
+    Settling,
+    /// ... in an earlier one: look again, and decide.
+    Settled,
+    /// The unit's start is waiting for the file (or on `ExecStartPost=`).
+    Looking,
+}
+
 /// What the runner needs to know about the manager.
 #[derive(Clone, Debug)]
 pub struct RunnerConfig {
@@ -77,8 +88,8 @@ pub struct Runner {
     ///
     /// A start whose command left nothing behind at first look is not failed on that look: the
     /// kernel may not have shown the daemon as the unit's yet (it was forked an instant ago), so
-    /// the entry holds the time to look once more.
-    pid_waits: BTreeMap<UnitName, Option<Instant>>,
+    /// the entry holds off until the step after.
+    pid_waits: BTreeMap<UnitName, PidWait>,
     finished: Vec<(JobInfo, JobResult)>,
     log: Vec<String>,
 }
@@ -237,35 +248,40 @@ impl Runner {
     /// inotify; here they are read on the tick), and forgets the units that are done starting.
     fn retry_pid_files(&mut self) {
         let now = Instant::now();
-        for (unit, settle) in self.pid_waits.clone() {
+        for (unit, wait) in self.pid_waits.clone() {
             let state = self
                 .executor
                 .service(&unit)
                 .map(|s| (s.state(), s.config().pid_file.clone()));
-            let Some((SubState::Start | SubState::StartPost, Some(path))) = state else {
+            let Some((state @ (SubState::Start | SubState::StartPost), Some(path))) = state else {
                 self.pid_waits.remove(&unit);
                 continue;
             };
-            if let Some(at) = settle {
-                // The first look found nothing of the unit left; this is the second.
-                if now < at {
-                    continue;
+            match wait {
+                PidWait::Settling => {
+                    self.pid_waits.insert(unit, PidWait::Settled);
                 }
-                let pid = self.read_pid_file(&unit, &path, true);
-                let left = !self.tracker.pids(&unit).is_empty();
-                self.pid_waits.insert(unit.clone(), None);
-                let effects = self.executor.main_pid_found(&unit, pid, left, now);
-                self.apply(effects);
-                continue;
+                PidWait::Settled => {
+                    self.pid_waits.insert(unit.clone(), PidWait::Looking);
+                    if state != SubState::Start {
+                        continue;
+                    }
+                    let pid = self.read_pid_file(&unit, &path, true);
+                    let left = !self.tracker.pids(&unit).is_empty();
+                    let effects = self.executor.main_pid_found(&unit, pid, left, now);
+                    self.apply(effects);
+                }
+                PidWait::Looking => {
+                    if !self.executor.awaiting_pid_file(&unit) {
+                        continue;
+                    }
+                    let Some(pid) = self.read_pid_file(&unit, &path, false) else {
+                        continue;
+                    };
+                    let effects = self.executor.main_pid_found(&unit, Some(pid), true, now);
+                    self.apply(effects);
+                }
             }
-            if !self.executor.awaiting_pid_file(&unit) {
-                continue;
-            }
-            let Some(pid) = self.read_pid_file(&unit, &path, false) else {
-                continue;
-            };
-            let effects = self.executor.main_pid_found(&unit, Some(pid), true, now);
-            self.apply(effects);
         }
     }
 
@@ -333,6 +349,8 @@ impl Runner {
             let now = Instant::now();
             let more = match effect {
                 Effect::NewInvocation { unit } => {
+                    // A look at the last start's pid file doesn't belong to this one.
+                    self.pid_waits.remove(&unit);
                     match exec::new_invocation_id() {
                         Ok(id) => {
                             self.tracker.remember_invocation(&unit, &id);
@@ -418,10 +436,10 @@ impl Runner {
                     let pid = self.find_main_pid(&unit, pid_file, guess);
                     let left = !self.tracker.pids(&unit).is_empty();
                     if has_file && pid.is_none() && !left {
-                        self.pid_waits.insert(unit, Some(now + TICK));
+                        self.pid_waits.insert(unit, PidWait::Settling);
                         continue;
                     }
-                    self.pid_waits.insert(unit.clone(), None);
+                    self.pid_waits.insert(unit.clone(), PidWait::Looking);
                     self.executor.main_pid_found(&unit, pid, left, now)
                 }
                 Effect::JobTimer { job, at } => {
@@ -503,12 +521,14 @@ enum PidFileError {
 const PID_FILE_MAX: u64 = 64;
 
 /// The pid in the first line of the file at `path`, as systemd reads it: decimal digits (a leading
-/// `+` is let through) and the line's end, nothing else around them. The file is opened without
-/// blocking (a FIFO is no pid file), has to be a regular file, and is read only so far.
+/// `+` is let through) and the line's end, nothing else around them. The file is not followed if it
+/// is a symlink (systemd follows those it judges safe; here the unit may own the directory, and
+/// the open must not reach another file, a device's say), is opened without blocking (a FIFO is no
+/// pid file), has to be a regular file, and is read only so far.
 fn read_pid(path: &Path) -> Result<u32, PidFileError> {
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags((OFlags::NONBLOCK | OFlags::CLOEXEC).bits() as i32)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC).bits() as i32)
         .open(path)
         .map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => PidFileError::Missing,
@@ -593,10 +613,13 @@ mod tests {
         assert_eq!(read_pid(&file), Err(PidFileError::Missing));
         std::fs::write(&file, "4242\n").unwrap();
         assert_eq!(read_pid(&file), Ok(4242));
-        // A symlink to a pid file is read through, as systemd does.
+        // A symlink to a pid file is not followed, not even to a good one.
         let link = dir.join("link.pid");
         std::os::unix::fs::symlink(&file, &link).unwrap();
-        assert_eq!(read_pid(&link), Ok(4242));
+        assert_eq!(
+            read_pid(&link),
+            Err(PidFileError::Invalid("can't be opened"))
+        );
         // Only the start of a long file is read: no pid has so many digits.
         std::fs::write(&file, "1".repeat(100_000)).unwrap();
         assert_eq!(read_pid(&file), invalid());

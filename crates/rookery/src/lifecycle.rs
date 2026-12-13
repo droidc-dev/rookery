@@ -1816,6 +1816,22 @@ mod tests {
         assert_eq!(t.exit(101, 0), ["timer off", "job Done"]);
         assert_eq!(t.state(), "running");
 
+        // A late pid while `ExecStartPost=` still runs, and nothing waits for it: ignored.
+        let mut t = service(
+            "Type=forking\nPIDFile=/run/a.pid\nExecStart=/bin/daemon\nExecStartPost=/bin/post\n",
+        );
+        t.start();
+        t.spawned(Role::Control, 100);
+        t.exit(100, 0);
+        t.service.main_pid_found(t.now, None, true);
+        t.spawned(Role::Control, 101);
+        assert!(!t.service.awaiting_pid_file());
+        assert_eq!(t.service.main_pid_found(t.now, Some(102), true), []);
+        assert_eq!(t.service.main_pid(), None);
+        assert_eq!(t.state(), "start-post");
+        assert_eq!(t.exit(101, 0), [] as [String; 0]);
+        assert!(t.service.awaiting_pid_file());
+
         // A daemon that was found and died while `ExecStartPost=` ran isn't waited for again.
         let mut t = service(
             "Type=forking\nPIDFile=/run/a.pid\nExecStart=/bin/daemon\nExecStartPost=/bin/post\n",

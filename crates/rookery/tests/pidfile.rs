@@ -97,7 +97,7 @@ fn a_forking_start_waits_for_its_pid_file() {
         &format!("(sleep 30 & echo $! > {d}/post.tmp)"),
         &format!("ExecStartPost=/bin/sh -c 'sleep 0.3; cp {d}/post.tmp {d}/post.pid'\n"),
     );
-    // A symlink to the file is read through.
+    // A symlink to the file is not followed.
     forking(
         &dir,
         "link",
@@ -176,7 +176,7 @@ fn a_forking_start_waits_for_its_pid_file() {
     let result = |u: &str| results[&format!("{u}.service")];
     let service = |u: &str| r.executor().service(&n(&format!("{u}.service"))).unwrap();
 
-    for up in ["now", "late", "post", "link"] {
+    for up in ["now", "late", "post"] {
         assert_eq!(result(up), JobResult::Done, "{up}: {log:?}");
         assert_eq!(service(up).active_state(), ActiveState::Active, "{up}");
         assert_eq!(service(up).main_pid(), Some(pid_in(&dir, up)), "{up}");
@@ -188,6 +188,7 @@ fn a_forking_start_waits_for_its_pid_file() {
         ("garbage", ServiceResult::Timeout),
         ("foreign", ServiceResult::Timeout),
         ("fifo", ServiceResult::Timeout),
+        ("link", ServiceResult::Timeout),
         ("gone", ServiceResult::Protocol),
     ] {
         assert_eq!(result(failed), JobResult::Failed, "{failed}: {log:?}");
@@ -215,11 +216,12 @@ fn a_forking_start_waits_for_its_pid_file() {
         1,
         "{log:?}"
     );
+    assert_eq!(said("link", "Failed to create reference"), 1, "{log:?}");
     assert_eq!(said("late", "Can't open PID file"), 1, "{log:?}");
     assert_eq!(said("now", "PID"), 0, "{log:?}");
 
     // The daemons the failed starts left are gone with them: a start that failed stops its processes.
-    for failed in ["too-late", "missing", "garbage", "fifo", "gone"] {
+    for failed in ["too-late", "missing", "garbage", "fifo", "link", "gone"] {
         assert!(
             r.tracker()
                 .pids(&n(&format!("{failed}.service")))
