@@ -312,11 +312,8 @@ fn state_line(r: &Runner, unit: &str) -> String {
 
 fn run_rookery(case: &Case) -> Trace {
     // Short enough for the notify socket's path.
-    let dir = PathBuf::from(format!(
-        "/tmp/rookery-diff-{}-{}",
-        std::process::id(),
-        case.name
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("rookery-diff-{}-{}", std::process::id(), case.name));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("units")).unwrap();
     let log = dir.join("log");

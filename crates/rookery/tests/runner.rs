@@ -79,7 +79,7 @@ fn run_until(r: &mut Runner, what: &str, done: impl Fn(&Runner) -> bool) {
 fn running_a_target() {
     become_subreaper().unwrap();
     // Short enough for a socket path wherever the temporary directory is.
-    let dir = PathBuf::from(format!("/tmp/rookery-runner-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rookery-runner-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("units")).unwrap();
     write(
