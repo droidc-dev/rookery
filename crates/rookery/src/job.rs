@@ -43,6 +43,10 @@
 //! by neither. Jobs on one unit merge
 //! ([`JobType::merge`]).
 //!
+//! `OnFailure=`, `OnSuccess=`, `Upholds=`, `StopWhenUnneeded=` and the part of `BindsTo=` that
+//! reacts to a unit stopping on its own don't change a plan: [`crate::executor`] queues their jobs
+//! when units change state, planned with [`Transaction::plan_by_dependency`].
+//!
 //! Not here yet: the `lenient`, `replace-irreversibly`, `flush`,
 //! `triggering` and `restart-dependencies` modes, which [`JobMode::parse`] refuses rather than
 //! treating as `replace`. The planner is type-agnostic: what a job does on a unit of each type is
@@ -357,6 +361,36 @@ impl Transaction {
         ty: JobType,
         mode: JobMode,
     ) -> Result<Transaction, TransactionError> {
+        Transaction::plan_from(graph, state, unit, ty, mode, true)
+    }
+
+    /// Plans a job the manager queues on its own, as a dependency of another unit rather than at a
+    /// user's request: the start of an `OnFailure=` unit, the stop of one bound to a unit that went
+    /// down. `RefuseManualStart=` and `RefuseManualStop=` don't apply to these (`systemd.unit(5)`:
+    /// "if it is started or stopped as a dependency of another unit, start-up or termination will
+    /// succeed"); everything else is planned as [`Transaction::plan`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::plan`], without [`TransactionError::Refused`].
+    pub fn plan_by_dependency(
+        graph: &DependencyGraph,
+        state: &Snapshot,
+        unit: &UnitName,
+        ty: JobType,
+        mode: JobMode,
+    ) -> Result<Transaction, TransactionError> {
+        Transaction::plan_from(graph, state, unit, ty, mode, false)
+    }
+
+    fn plan_from(
+        graph: &DependencyGraph,
+        state: &Snapshot,
+        unit: &UnitName,
+        ty: JobType,
+        mode: JobMode,
+        manual: bool,
+    ) -> Result<Transaction, TransactionError> {
         let found = graph.unit(unit);
         let id = found.map_or_else(|| unit.clone(), |u| u.id.clone());
         let load_state = found.map_or(LoadState::NotFound, |u| u.state.clone());
@@ -382,9 +416,10 @@ impl Transaction {
             }
             JobType::Reload | JobType::TryReload => &[],
         };
-        if refuse_keys
-            .iter()
-            .any(|key| found.and_then(|u| u.bool("Unit", key)) == Some(true))
+        if manual
+            && refuse_keys
+                .iter()
+                .any(|key| found.and_then(|u| u.bool("Unit", key)) == Some(true))
         {
             return Err(TransactionError::Refused { unit: id, ty });
         }
@@ -2243,5 +2278,304 @@ mod tests {
             jobs(&plan(&g, &s, "a.service", JobType::Reload, JobMode::Fail)),
             ["a.service reload!"]
         );
+    }
+
+    /// `systemd.unit(5)`, `BindsTo=`: "very similar in style to Requires=": a start pulls in a
+    /// required start, and a stop or restart of the unit bound to stops or restarts the binding
+    /// unit. What it adds, stopping on an unexpected stop, is [`crate::executor`]'s.
+    #[test]
+    fn binds_to_plans_like_requires() {
+        let u = Units::new(&[
+            ("a.service", "BindsTo=b.service\nAfter=b.service\n"),
+            ("b.service", ""),
+        ]);
+        let g = u.graph(&["a.service"]);
+        let t = start(&g, &[], "a.service");
+        assert_eq!(jobs(&t), ["a.service start!", "b.service start!"]);
+        assert_eq!(order(&t), ["b.service < a.service"]);
+        let both = ["a.service", "b.service"];
+        assert_eq!(
+            jobs(&stop(&g, &both, "b.service")),
+            ["a.service stop!", "b.service stop!"]
+        );
+        let t = plan(
+            &g,
+            &snapshot(&both),
+            "b.service",
+            JobType::Restart,
+            JobMode::Replace,
+        );
+        assert_eq!(jobs(&t), ["a.service try-restart!", "b.service restart!"]);
+        // Starting the bound unit doesn't start the binding one.
+        assert_eq!(jobs(&start(&g, &[], "b.service")), ["b.service start!"]);
+    }
+
+    /// `PartOf=`: "similar to Requires=, but limited to stopping and restarting of units ... a
+    /// one-way dependency": a start pulls nothing in either way, and a stop of the part reaches
+    /// nothing.
+    #[test]
+    fn part_of_propagates_stops_and_restarts_only_one_way() {
+        let u = Units::new(&[
+            ("part.service", "PartOf=whole.target\n"),
+            ("whole.target", ""),
+        ]);
+        let g = u.graph(&["part.service", "whole.target"]);
+        assert_eq!(
+            jobs(&start(&g, &[], "part.service")),
+            ["part.service start!"]
+        );
+        assert_eq!(
+            jobs(&start(&g, &[], "whole.target")),
+            ["whole.target start!"]
+        );
+        let both = ["part.service", "whole.target"];
+        assert_eq!(
+            jobs(&stop(&g, &both, "whole.target")),
+            ["part.service stop!", "whole.target stop!"]
+        );
+        assert_eq!(
+            jobs(&stop(&g, &both, "part.service")),
+            ["part.service stop!"]
+        );
+        let t = plan(
+            &g,
+            &snapshot(&both),
+            "whole.target",
+            JobType::Restart,
+            JobMode::Replace,
+        );
+        assert_eq!(
+            jobs(&t),
+            ["part.service try-restart!", "whole.target restart!"]
+        );
+    }
+
+    /// `Upholds=`: "similar to Wants=" for the start itself (what it keeps doing while the unit is
+    /// up is [`crate::executor`]'s): a wanted start, and one that didn't load is left out.
+    #[test]
+    fn upholds_pulls_in_like_wants() {
+        let u = Units::new(&[
+            ("h.target", "Upholds=u.service gone.service\n"),
+            ("u.service", ""),
+        ]);
+        let g = u.graph(&["h.target"]);
+        let t = start(&g, &[], "h.target");
+        assert_eq!(jobs(&t), ["h.target start!", "u.service start"]);
+        assert_eq!(
+            t.warnings(),
+            ["gone.service is not-found; h.target start goes ahead without it"]
+        );
+        // Stopping the holder leaves the upheld unit alone.
+        let both = ["h.target", "u.service"];
+        assert_eq!(jobs(&stop(&g, &both, "h.target")), ["h.target stop!"]);
+    }
+
+    /// `OnFailure=`/`OnSuccess=` units are started when the unit fails or stops, not with it, and
+    /// `StopWhenUnneeded=` changes no plan: both are [`crate::executor`]'s. What it queues is
+    /// planned as a dependency: `RefuseManualStart=`/`RefuseManualStop=` "if it is started or
+    /// stopped as a dependency of another unit, start-up or termination will succeed", while
+    /// `isolate` still needs `AllowIsolate=`.
+    #[test]
+    fn jobs_planned_as_dependencies_ignore_refuse_manual() {
+        let u = Units::new(&[
+            (
+                "a.service",
+                "OnFailure=h.service\nOnSuccess=s.service\nWants=n.target\n",
+            ),
+            ("h.service", "RefuseManualStart=yes\nRefuseManualStop=yes\n"),
+            ("s.service", ""),
+            ("n.target", "StopWhenUnneeded=yes\n"),
+            ("i.target", ""),
+        ]);
+        let g = u.graph(&["a.service", "i.target"]);
+        assert_eq!(
+            jobs(&start(&g, &[], "a.service")),
+            ["a.service start!", "n.target start"]
+        );
+        assert_eq!(
+            jobs(&stop(&g, &["a.service", "n.target"], "a.service")),
+            ["a.service stop!"]
+        );
+        let s = snapshot(&[]);
+        for ty in [JobType::Start, JobType::Stop] {
+            assert_eq!(
+                error(&g, &s, "h.service", ty, JobMode::Replace),
+                TransactionError::Refused {
+                    unit: n("h.service"),
+                    ty
+                }
+            );
+            let t = Transaction::plan_by_dependency(&g, &s, &n("h.service"), ty, JobMode::Replace)
+                .unwrap();
+            assert_eq!(t.jobs().len(), 1);
+        }
+        assert_eq!(
+            Transaction::plan_by_dependency(
+                &g,
+                &s,
+                &n("i.target"),
+                JobType::Start,
+                JobMode::Isolate
+            )
+            .unwrap_err(),
+            TransactionError::IsolateRefused(n("i.target"))
+        );
+    }
+
+    /// `PropagatesStopTo=`/`StopPropagatedFrom=`: "Issuing a stop request on a unit will
+    /// automatically also enqueue stop requests on all units that are linked to it using these two
+    /// settings"; `PropagatesReloadTo=`/`ReloadPropagatedFrom=` the same for reloads. Each job type,
+    /// with the unit up and down, against each spelling and `PartOf=`: stops propagate stops,
+    /// restarts go out as try-restarts as for `PartOf=` (decided in this module), reloads as
+    /// try-reloads, and nothing else propagates along them.
+    #[test]
+    fn stop_and_reload_propagation_by_job_type() {
+        const RELOADS: &str = "[Service]\nExecStart=/bin/x\nExecReload=/bin/x\n";
+        let hub =
+            format!("PropagatesStopTo=pst.service\nPropagatesReloadTo=prt.service\n{RELOADS}");
+        let spf = format!("StopPropagatedFrom=hub.service\n{RELOADS}");
+        let rpf = format!("ReloadPropagatedFrom=hub.service\n{RELOADS}");
+        let part = format!("PartOf=hub.service\n{RELOADS}");
+        let u = Units::new(&[
+            ("hub.service", &hub),
+            ("pst.service", RELOADS),
+            ("prt.service", RELOADS),
+            ("spf.service", &spf),
+            ("rpf.service", &rpf),
+            ("part.service", &part),
+        ]);
+        let g = u.graph(&[
+            "hub.service",
+            "pst.service",
+            "prt.service",
+            "spf.service",
+            "rpf.service",
+            "part.service",
+        ]);
+        let others = [
+            "pst.service",
+            "prt.service",
+            "spf.service",
+            "rpf.service",
+            "part.service",
+        ];
+        let mut all = others.to_vec();
+        all.push("hub.service");
+        let stops = ["part.service", "pst.service", "spf.service"];
+        let reloads = ["prt.service", "rpf.service"];
+        for (ty, hub_up, propagated, as_ty, required) in [
+            (JobType::Start, false, &[][..], JobType::Start, false),
+            (JobType::Stop, true, &stops[..], JobType::Stop, true),
+            (
+                JobType::Restart,
+                true,
+                &stops[..],
+                JobType::TryRestart,
+                true,
+            ),
+            (
+                JobType::Restart,
+                false,
+                &stops[..],
+                JobType::TryRestart,
+                true,
+            ),
+            (
+                JobType::TryRestart,
+                true,
+                &stops[..],
+                JobType::TryRestart,
+                true,
+            ),
+            (
+                JobType::TryRestart,
+                false,
+                &[][..],
+                JobType::TryRestart,
+                true,
+            ),
+            (
+                JobType::Reload,
+                true,
+                &reloads[..],
+                JobType::TryReload,
+                false,
+            ),
+            (
+                JobType::TryReload,
+                true,
+                &reloads[..],
+                JobType::TryReload,
+                false,
+            ),
+            (
+                JobType::TryReload,
+                false,
+                &[][..],
+                JobType::TryReload,
+                false,
+            ),
+            (
+                JobType::ReloadOrRestart,
+                true,
+                &reloads[..],
+                JobType::TryReload,
+                false,
+            ),
+            (
+                JobType::ReloadOrRestart,
+                false,
+                &[][..],
+                JobType::TryReload,
+                false,
+            ),
+        ] {
+            let active: &[&str] = if hub_up { &all } else { &others };
+            let t = plan(&g, &snapshot(active), "hub.service", ty, JobMode::Replace);
+            let mut expected: Vec<String> = propagated
+                .iter()
+                .map(|u| format!("{u} {as_ty}{}", if required { "!" } else { "" }))
+                .collect();
+            expected.push(format!("hub.service {ty}!"));
+            expected.sort();
+            assert_eq!(
+                jobs(&t),
+                expected,
+                "{ty} with the hub {}",
+                if hub_up { "up" } else { "down" }
+            );
+        }
+    }
+
+    /// Propagation goes on from the units it reaches, along either spelling.
+    #[test]
+    fn stop_and_reload_propagation_is_transitive() {
+        const RELOADS: &str = "[Service]\nExecStart=/bin/x\nExecReload=/bin/x\n";
+        let a = format!("PropagatesStopTo=b.service\nPropagatesReloadTo=b.service\n{RELOADS}");
+        let c = format!("StopPropagatedFrom=b.service\nReloadPropagatedFrom=b.service\n{RELOADS}");
+        let u = Units::new(&[("a.service", &a), ("b.service", RELOADS), ("c.service", &c)]);
+        let g = u.graph(&["a.service", "b.service", "c.service"]);
+        let all = ["a.service", "b.service", "c.service"];
+        assert_eq!(
+            jobs(&stop(&g, &all, "a.service")),
+            ["a.service stop!", "b.service stop!", "c.service stop!"]
+        );
+        let t = plan(
+            &g,
+            &snapshot(&all),
+            "a.service",
+            JobType::Reload,
+            JobMode::Replace,
+        );
+        assert_eq!(
+            jobs(&t),
+            [
+                "a.service reload!",
+                "b.service try-reload",
+                "c.service try-reload"
+            ]
+        );
+        // Nothing goes back the other way.
+        assert_eq!(jobs(&stop(&g, &all, "c.service")), ["c.service stop!"]);
     }
 }
