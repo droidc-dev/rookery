@@ -16,4 +16,5 @@ start reloading.service
 checkpoint
 reload reloading.service
 settle
+sleep 1000
 checkpoint

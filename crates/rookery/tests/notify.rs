@@ -1035,16 +1035,32 @@ fn a_service_without_a_watchdog_gets_none_in_its_environment() {
 #[test]
 fn only_the_main_process_may_ping_by_default() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    // `WatchdogSec=` makes `NotifyAccess=main` the default: a child's pings don't count.
+    // `WatchdogSec=` makes `NotifyAccess=main` the default: the pings of a child, several
+    // intervals' worth of them, don't count...
+    let pings = "child:WATCHDOG=1;".repeat(6);
     let mut rig = Rig::new(
         "watchdog-access",
         "svc.service",
         &format!(
-            "Type=simple\nWatchdogSec=400ms\nWatchdogSignal=SIGTERM\nExecStart={}\n",
-            helper("child:WATCHDOG=1;wait:never")
+            "Type=simple\nWatchdogSec=1s\nWatchdogSignal=SIGTERM\nExecStart={}\n",
+            helper(&format!("{pings}wait:never"))
         ),
     );
     rig.request(JobType::Start);
     rig.until("the watchdog", |r| r.state() == Failed);
     assert_eq!(watchdog_result(&rig), "watchdog");
+
+    // ...and with `NotifyAccess=all` they do: the same pings keep it up.
+    let mut rig = Rig::new(
+        "watchdog-access-all",
+        "svc.service",
+        &format!(
+            "Type=simple\nWatchdogSec=1s\nNotifyAccess=all\nWatchdogSignal=SIGTERM\nExecStart={}\n",
+            helper(&format!("{pings}touch:pinged;wait:go-exit;exit:0"))
+        ),
+    );
+    rig.request(JobType::Start);
+    rig.until("the pings", |r| r.marker("pinged"));
+    assert_eq!(rig.state(), Active);
+    assert_eq!(watchdog_result(&rig), "success");
 }

@@ -890,6 +890,11 @@ impl Service {
         self.fail(ServiceResult::Watchdog);
         // What was still to run in this state is given up with the processes.
         self.commands.clear();
+        if self.job == Some(Job::Reload) {
+            // systemd cancels this job as the watchdog fires, which isn't a result the executor
+            // ends a job with (it would drop it): it fails here.
+            self.finish_job(JobResult::Failed);
+        }
         self.reload_notified = ReloadNotified::None;
         self.enter_signal(now, SubState::StopWatchdog);
     }
@@ -1532,9 +1537,7 @@ impl Service {
         } else {
             SubState::Dead
         };
-        // A reload job the watchdog interrupted ends with the stop, as systemd's does (cancelled
-        // there, which the executor doesn't end a job with: it fails here).
-        let job = if failed && matches!(self.job, Some(Job::Start | Job::Reload)) {
+        let job = if failed && self.job == Some(Job::Start) {
             JobResult::Failed
         } else {
             JobResult::Done
@@ -3510,15 +3513,18 @@ mod tests {
         t.at(1.0);
         t.reload();
         t.spawned(Role::Control, 101);
-        assert_eq!(t.timer(2.0), ["kill All 6", "kill All 18", "timer 92"]);
+        // The reload job ends as the watchdog fires, failed.
+        assert_eq!(
+            t.timer(2.0),
+            ["job Failed", "kill All 6", "kill All 18", "timer 92"]
+        );
         assert_eq!(t.state(), "stop-watchdog");
         assert_eq!(t.service.active_state(), ActiveState::Deactivating);
         assert_eq!(t.service.result(), ServiceResult::Watchdog);
-        // The reload job lasts as long as the stop, and fails with it. The reload command's exit
-        // is of no more interest.
+        // The reload command's exit is of no more interest, and the stop has no job to end.
         assert_eq!(t.exit(101, 0), [] as [String; 0]);
         assert_eq!(t.killed(100, 6), [] as [String; 0]);
-        assert_eq!(t.gone(), ["timer off", "job Failed"]);
+        assert_eq!(t.gone(), ["timer off"]);
         assert_eq!(t.state(), "failed");
     }
 
