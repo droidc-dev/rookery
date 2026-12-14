@@ -1,0 +1,57 @@
+# ConditionNeedsUpdate= with the stamp of /etc missing against /usr and the stamp of /var equal.
+--- a-etc.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=/etc
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- b-var.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=/var
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- c-not-etc.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=!/etc
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- d-not-var.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=!/var
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- e-assert.service
+[Unit]
+DefaultDependencies=no
+AssertNeedsUpdate=/etc
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- host
+stamp /etc missing
+stamp /var equal
+--- script
+start a-etc.service
+start b-var.service
+start c-not-etc.service
+start d-not-var.service
+start e-assert.service
+settle
+checkpoint

@@ -1,0 +1,46 @@
+# An argument that isn't a boolean fails the condition, negated or not (and an assert fails the start).
+--- a-foo.service
+[Unit]
+DefaultDependencies=no
+ConditionFirstBoot=foo
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- b-not-foo.service
+[Unit]
+DefaultDependencies=no
+ConditionFirstBoot=!foo
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- c-assert.service
+[Unit]
+DefaultDependencies=no
+AssertFirstBoot=foo
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- d-empty.service
+[Unit]
+DefaultDependencies=no
+ConditionFirstBoot=
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- host
+first-boot no
+--- script
+start a-foo.service
+start b-not-foo.service
+start c-assert.service
+start d-empty.service
+settle
+checkpoint

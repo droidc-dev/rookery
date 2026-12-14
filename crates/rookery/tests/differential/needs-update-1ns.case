@@ -1,0 +1,27 @@
+# The stamp's modification time is compared to the nanosecond.
+--- a-etc.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=/etc
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- b-var.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=/var
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- host
+stamp /etc older-1ns
+stamp /var newer-1ns
+--- script
+start a-etc.service
+start b-var.service
+settle
+checkpoint
