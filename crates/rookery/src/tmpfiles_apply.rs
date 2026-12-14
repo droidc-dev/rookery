@@ -19,7 +19,36 @@ use std::io;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use crate::tmpfiles_plan::{Item, Kind, Step};
+use crate::tmpfiles::config_files;
+use crate::tmpfiles_plan::{parse, plan, Item, Kind, Options, Step};
+
+/// What [`run`] found wrong.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    /// Lines skipped, and duplicates ignored.
+    pub warnings: Vec<String>,
+    /// Steps that failed.
+    pub failures: Vec<String>,
+}
+
+/// `systemd-tmpfiles --root=<root>` with `options`: the configuration of the guest at `root` (see
+/// [`crate::tmpfiles::config_files`]), planned and applied.
+pub fn run(root: &Path, options: Options) -> Report {
+    let mut items = Vec::new();
+    let mut report = Report::default();
+    for file in config_files(root) {
+        let Ok(text) = fs::read_to_string(&file.host) else {
+            continue;
+        };
+        let (found, warnings) = parse(&text, &file.guest.display().to_string());
+        items.extend(found);
+        report.warnings.extend(warnings);
+    }
+    let (steps, warnings) = plan(&items, options);
+    report.warnings.extend(warnings);
+    report.failures = apply(root, &steps);
+    report
+}
 
 /// Runs `steps` under `root`; the failures, one message each, in order.
 pub fn apply(root: &Path, steps: &[Step]) -> Vec<String> {
@@ -211,10 +240,9 @@ fn remove(root: &Path, item: &Item) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::loader::testdir::TempDir;
-    use crate::tmpfiles_plan::{parse, plan, Options};
 
     /// Runs `conf` under `t`, and returns the failures.
-    fn run(t: &TempDir, conf: &str, create: bool, remove: bool) -> Vec<String> {
+    fn conf(t: &TempDir, conf: &str, create: bool, remove: bool) -> Vec<String> {
         let (items, warnings) = parse(conf, "t");
         assert_eq!(warnings, Vec::<String>::new());
         let (steps, _) = plan(
@@ -243,7 +271,7 @@ mod tests {
     #[test]
     fn directories_and_files_are_made_with_their_modes() {
         let t = TempDir::new();
-        let f = run(
+        let f = conf(
             &t,
             "d /v/d1 0750\nd /v/p/q\nf /v/np/deep/f1 0600 - - - hi\nf /v/f2\nF /v/f3 0640 - - - x\nD /v/D 0711",
             true,
@@ -279,13 +307,13 @@ mod tests {
         let h = t.write("v/h", "old");
         fs::set_permissions(&h, fs::Permissions::from_mode(0o600)).unwrap();
         // No mode: nothing changes, and a file keeps its content.
-        assert!(run(&t, "d /v/d\nf /v/f - - - - new", true, false).is_empty());
+        assert!(conf(&t, "d /v/d\nf /v/f - - - - new", true, false).is_empty());
         assert_eq!(
             (mode(&t, "v/d"), mode(&t, "v/f"), text(&t, "v/f")),
             (0o700, 0o600, "old".into())
         );
         // A mode is set, and F writes the argument again.
-        assert!(run(
+        assert!(conf(
             &t,
             "d /v/d 0755\nf /v/g 0600\nF /v/h 0644 - - - new",
             true,
@@ -304,7 +332,7 @@ mod tests {
         let t = TempDir::new();
         t.link("v/old", "/old");
         fs::create_dir_all(t.path().join("v/dir")).unwrap();
-        let f = run(
+        let f = conf(
             &t,
             "L /v/new - - - - /target\nL /v/dflt\nL /v/dash - - - - -\nL /v/old - - - - /other\nL /v/dir - - - - /x",
             true,
@@ -318,7 +346,7 @@ mod tests {
         assert_eq!(target("v/old"), Path::new("/old"));
         assert!(t.path().join("v/dir").is_dir());
         // L+ replaces a link, not a directory.
-        let f = run(
+        let f = conf(
             &t,
             "L+ /v/old - - - - /other\nL+ /v/dir - - - - /x",
             true,
@@ -335,7 +363,7 @@ mod tests {
         t.write("v/z/s/g", "2");
         t.write("v/zf", "q");
         t.link("v/z/ln", "/nowhere");
-        let f = run(
+        let f = conf(
             &t,
             "Z /v/z 0750\nz /v/zf 0600\nz /v/zf 0644\nz /v/none 0600\nz /v/zf",
             true,
@@ -359,6 +387,36 @@ mod tests {
     }
 
     #[test]
+    fn run_reads_the_guests_configuration() {
+        let t = TempDir::new();
+        t.write("usr/lib/tmpfiles.d/a.conf", "d /v/a 0750\nd /v/b\nx /v/c\n");
+        t.write("etc/tmpfiles.d/b.conf", "d /v/b 0700\nd! /v/boot\n");
+        let options = Options {
+            create: true,
+            ..Default::default()
+        };
+        let report = run(t.path(), options);
+        assert_eq!(report.failures, Vec::<String>::new());
+        assert_eq!(
+            report.warnings,
+            [
+                "/usr/lib/tmpfiles.d/a.conf:3: type 'x' is not supported",
+                "/etc/tmpfiles.d/b.conf:1: duplicate line for path \"/v/b\", ignoring",
+            ]
+        );
+        assert_eq!((mode(&t, "v/a"), mode(&t, "v/b")), (0o750, 0o755));
+        assert!(!t.path().join("v/boot").exists());
+        run(
+            t.path(),
+            Options {
+                boot: true,
+                ..options
+            },
+        );
+        assert!(t.path().join("v/boot").is_dir());
+    }
+
+    #[test]
     fn removal() {
         let t = TempDir::new();
         t.write("v/rm1", "x");
@@ -369,7 +427,7 @@ mod tests {
         fs::create_dir_all(t.path().join("v/empty")).unwrap();
         fs::create_dir_all(t.path().join("v/full")).unwrap();
         t.write("v/full/a", "a");
-        let f = run(
+        let f = conf(
             &t,
             "r /v/rm1\nR /v/R\nD /v/D 0700\nr /v/empty\nr /v/full\nr /v/missing\nr- /v/full2\nd /v/new",
             false,
@@ -392,7 +450,7 @@ mod tests {
         let t = TempDir::new();
         fs::create_dir_all(t.path().join("v/dir")).unwrap();
         t.write("v/file", "");
-        let f = run(
+        let f = conf(
             &t,
             "f /v/dir\nd /v/file\nd- /v/file\nd /v/ok\nd /v/file/under",
             true,
@@ -413,7 +471,7 @@ mod tests {
         t.link("v/abs", "/inner");
         fs::create_dir_all(t.path().join("inner")).unwrap();
         t.link("v/up", "../../..");
-        let f = run(
+        let f = conf(
             &t,
             "f /v/abs/file - - - - in\nd /v/up/escape\nr /\nR /v/..",
             true,
@@ -431,7 +489,7 @@ mod tests {
         assert!(t.path().join("v").exists());
         // A loop of links ends.
         t.link("loop", "/loop");
-        let f = run(&t, "d /loop/x", true, false);
+        let f = conf(&t, "d /loop/x", true, false);
         assert!(f[0].contains("too many levels"), "{f:?}");
     }
 }

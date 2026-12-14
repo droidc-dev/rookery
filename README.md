@@ -10,7 +10,7 @@ there:
 - a job engine and unit lifecycle (start, stop, restart, ordering),
 - an executor and runner that spawn services, track their processes without cgroups, and handle
   `sd_notify` messages,
-- `tmpfiles.d` handling.
+- `tmpfiles.d` handling: the configuration that applies, and `--create`, `--remove` and `--boot` for the common line types.
 
 It has no Android-specific code and is tested on plain Linux, including against the host's real
 systemd. A `systemd1` D-Bus server (`rookery-dbus`) and a manager binary are planned.
