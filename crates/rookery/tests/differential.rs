@@ -461,6 +461,13 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// How often the container script tries a journal read before giving up on the run.
+const JOURNAL_ATTEMPTS: usize = 5;
+/// How often a case is run (in a fresh container) when its journal was unreadable.
+const RUN_ATTEMPTS: usize = 3;
+/// What the container script prints when it gave up reading the journal.
+const JOURNAL_UNREADABLE: &str = "@@journal-unreadable";
+
 /// The shell script that runs `case` inside the container and prints what each checkpoint saw.
 fn systemd_script(case: &Case) -> String {
     let units: Vec<String> = case.unit_names().into_iter().map(quote).collect();
@@ -483,8 +490,14 @@ mkdir -p /run/rk
     }
     s.push_str(&format!(
         r#"systemctl daemon-reload
-journalctl --sync
-cursor=$(journalctl -q -n1 -o cat --show-cursor | sed -n 's/^-- cursor: //p')
+cursor=
+n=0
+while [ -z "$cursor" ] && [ "$n" -lt {JOURNAL_ATTEMPTS} ]; do
+  journalctl --sync
+  cursor=$(journalctl -q -n1 -o cat --show-cursor 2>/dev/null | sed -n 's/^-- cursor: //p')
+  n=$((n + 1))
+  [ -n "$cursor" ] || sleep 0.2
+done
 lines=0
 settle() {{
   i=0
@@ -493,10 +506,23 @@ settle() {{
   done
   sleep 0.3
 }}
+read_journal() {{
+  n=0
+  while :; do
+    journalctl --sync
+    if [ -n "$cursor" ]; then set -- --after-cursor="$cursor"; else set --; fi
+    journalctl -q "$@" -o export --show-cursor \
+      --output-fields=UNIT,JOB_TYPE,JOB_RESULT,JOB_ID > /run/rk/journal 2> /run/rk/journal.err && return 0
+    n=$((n + 1))
+    if [ "$n" -ge {JOURNAL_ATTEMPTS} ]; then
+      echo "{JOURNAL_UNREADABLE} $(head -n1 /run/rk/journal.err)"
+      exit 3
+    fi
+    sleep 0.2
+  done
+}}
 checkpoint() {{
-  journalctl --sync
-  journalctl -q --after-cursor="$cursor" -o export --show-cursor \
-    --output-fields=UNIT,JOB_TYPE,JOB_RESULT,JOB_ID > /run/rk/journal
+  read_journal
   c=$(sed -n 's/^-- cursor: //p' /run/rk/journal)
   [ -n "$c" ] && cursor=$c
   echo @@journal
@@ -508,7 +534,9 @@ checkpoint() {{
   systemctl show -p Id,ActiveState,SubState,Result,NRestarts {units}
   echo @@end
 }}
-"#
+"#,
+        JOURNAL_ATTEMPTS = JOURNAL_ATTEMPTS,
+        JOURNAL_UNREADABLE = JOURNAL_UNREADABLE,
     ));
     for cmd in &case.script {
         let line = match cmd {
@@ -606,6 +634,51 @@ fn job_lines(
         .collect()
 }
 
+/// Why one run of a case under systemd gave no usable trace.
+#[derive(Debug, PartialEq, Eq)]
+enum RunError {
+    /// The journal could not be read even after retrying (e.g. "Failed to seek to cursor"): the
+    /// trace would have been empty, which is not a divergence, so say so loudly.
+    JournalUnreadable(String),
+    Other(String),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::JournalUnreadable(why) => write!(
+                f,
+                "journal unreadable after {JOURNAL_ATTEMPTS} attempts in each of {RUN_ATTEMPTS} \
+                 runs (not a divergence from systemd): {why}"
+            ),
+            RunError::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+/// The reason the script gave up reading the journal, if it did.
+fn journal_unreadable(out: &str) -> Option<&str> {
+    out.lines()
+        .find_map(|l| l.strip_prefix(JOURNAL_UNREADABLE))
+        .map(str::trim)
+}
+
+/// Runs `run` until it succeeds, or fails with something other than an unreadable journal, or has
+/// been tried `attempts` times (each a fresh container with a fresh journal).
+fn run_with_retries<T>(
+    attempts: usize,
+    mut run: impl FnMut() -> Result<T, RunError>,
+) -> Result<T, RunError> {
+    let mut last = None;
+    for _ in 0..attempts {
+        match run() {
+            Err(e @ RunError::JournalUnreadable(_)) => last = Some(e),
+            done => return done,
+        }
+    }
+    Err(last.unwrap_or_else(|| RunError::Other("no attempts".to_string())))
+}
+
 fn parse_systemd_output(case: &Case, out: &str) -> Trace {
     let units = case.unit_names();
     let mut trace = Vec::new();
@@ -671,39 +744,45 @@ impl Drop for Container {
 }
 
 fn run_systemd(case: &Case, image: &str) -> Result<Trace, String> {
+    run_with_retries(RUN_ATTEMPTS, || run_systemd_once(case, image)).map_err(|e| e.to_string())
+}
+
+fn run_systemd_once(case: &Case, image: &str) -> Result<Trace, RunError> {
+    let other = |s: String| RunError::Other(s);
     let name = format!("rookery-diff-{}-{}", std::process::id(), case.name);
     let started = podman(&["run", "-d", "--rm", "--name", &name, image])
         .stdout(Stdio::null())
         .status()
-        .map_err(|e| format!("podman run: {e}"))?;
+        .map_err(|e| other(format!("podman run: {e}")))?;
     if !started.success() {
-        return Err(format!("podman run {image} failed: {started}"));
+        return Err(other(format!("podman run {image} failed: {started}")));
     }
     let _container = Container(name.clone());
     let mut child = podman(&["exec", "-i", &name, "sh", "-s"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("podman exec: {e}"))?;
+        .map_err(|e| other(format!("podman exec: {e}")))?;
     child
         .stdin
         .take()
         .unwrap()
         .write_all(systemd_script(case).as_bytes())
-        .map_err(|e| format!("writing the script: {e}"))?;
+        .map_err(|e| other(format!("writing the script: {e}")))?;
     let out = child
         .wait_with_output()
-        .map_err(|e| format!("podman exec: {e}"))?;
+        .map_err(|e| other(format!("podman exec: {e}")))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if let Some(why) = journal_unreadable(&stdout) {
+        return Err(RunError::JournalUnreadable(why.to_string()));
+    }
     if !out.status.success() {
-        return Err(format!(
+        return Err(other(format!(
             "the script failed in the container: {}",
             out.status
-        ));
+        )));
     }
-    Ok(parse_systemd_output(
-        case,
-        &String::from_utf8_lossy(&out.stdout),
-    ))
+    Ok(parse_systemd_output(case, &stdout))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -885,4 +964,79 @@ fn systemd_matches_recording() {
         }
     }
     assert!(problems.is_empty(), "\n{}", problems.join("\n\n"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The retry logic (runs without a container)
+
+#[test]
+fn unreadable_journal_is_found_in_the_script_output() {
+    let out = format!("@@journal\n@@end\n{JOURNAL_UNREADABLE} Failed to seek to cursor: Cannot assign requested address\n");
+    assert_eq!(
+        journal_unreadable(&out),
+        Some("Failed to seek to cursor: Cannot assign requested address")
+    );
+    assert_eq!(
+        journal_unreadable("@@journal\njob a.service start done\n@@end\n"),
+        None
+    );
+    assert_eq!(
+        journal_unreadable(&format!("{JOURNAL_UNREADABLE}\n")),
+        Some("")
+    );
+}
+
+#[test]
+fn a_run_with_an_unreadable_journal_is_retried_until_it_reads() {
+    let mut calls = 0;
+    let got = run_with_retries(RUN_ATTEMPTS, || {
+        calls += 1;
+        if calls < RUN_ATTEMPTS {
+            Err(RunError::JournalUnreadable("seek".to_string()))
+        } else {
+            Ok(calls)
+        }
+    });
+    assert_eq!(got, Ok(RUN_ATTEMPTS));
+    assert_eq!(calls, RUN_ATTEMPTS);
+}
+
+#[test]
+fn a_journal_that_stays_unreadable_fails_loudly_after_the_bound() {
+    let mut calls = 0;
+    let got: Result<(), _> = run_with_retries(RUN_ATTEMPTS, || {
+        calls += 1;
+        Err(RunError::JournalUnreadable(format!("seek {calls}")))
+    });
+    assert_eq!(calls, RUN_ATTEMPTS);
+    let err = got.unwrap_err();
+    assert_eq!(
+        err,
+        RunError::JournalUnreadable(format!("seek {RUN_ATTEMPTS}"))
+    );
+    let text = err.to_string();
+    assert!(text.contains("journal unreadable"), "{text}");
+    assert!(text.contains("not a divergence"), "{text}");
+}
+
+#[test]
+fn other_failures_and_successes_are_not_retried() {
+    let mut calls = 0;
+    let got: Result<(), _> = run_with_retries(RUN_ATTEMPTS, || {
+        calls += 1;
+        Err(RunError::Other("podman run failed".to_string()))
+    });
+    assert_eq!(
+        (calls, got),
+        (1, Err(RunError::Other("podman run failed".to_string())))
+    );
+    let mut calls = 0;
+    assert_eq!(
+        run_with_retries(RUN_ATTEMPTS, || {
+            calls += 1;
+            Ok::<_, RunError>(7)
+        }),
+        Ok(7)
+    );
+    assert_eq!(calls, 1);
 }
