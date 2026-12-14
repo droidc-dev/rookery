@@ -29,6 +29,8 @@
 //! - [`track`]: which processes belong to which unit, without cgroups, and signalling them.
 //! - [`options`]: which settings the stand-in honours, and a notice for every one it doesn't.
 //! - [`tmpfiles`]: which `tmpfiles.d(5)` files apply, merged for the image's own `systemd-tmpfiles`.
+//! - [`tmpfiles_plan`], [`tmpfiles_apply`]: what `systemd-tmpfiles --create`, `--remove` and `--boot` do with
+//!   those files, as a plan and under a guest root.
 
 pub mod condition;
 pub mod exec;
@@ -49,6 +51,8 @@ pub mod specifier;
 pub mod syntax;
 pub mod time;
 pub mod tmpfiles;
+pub mod tmpfiles_apply;
+pub mod tmpfiles_plan;
 pub mod track;
 
 pub use loader::{LoadState, LoadedUnit, Loader};
