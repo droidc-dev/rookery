@@ -28,6 +28,7 @@
 //! - [`runner`]: the executor connected to real processes, the notify socket and timers.
 //! - [`track`]: which processes belong to which unit, without cgroups, and signalling them.
 //! - [`options`]: which settings the stand-in honours, and a notice for every one it doesn't.
+//! - [`sysusers`]: which `sysusers.d(5)` files apply.
 //! - [`tmpfiles`]: which `tmpfiles.d(5)` files apply, merged for the image's own `systemd-tmpfiles`.
 
 pub mod condition;
@@ -47,6 +48,7 @@ pub mod runner;
 pub mod service;
 pub mod specifier;
 pub mod syntax;
+pub mod sysusers;
 pub mod time;
 pub mod tmpfiles;
 pub mod track;

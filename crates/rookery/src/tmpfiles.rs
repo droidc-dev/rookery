@@ -39,9 +39,15 @@ pub struct ConfigFile {
 /// whose winning file is a symlink to `/dev/null` is masked and left out, as are empty files, which
 /// contribute nothing either way.
 pub fn config_files(root: &Path) -> Vec<ConfigFile> {
+    config_files_in(root, &CONFIG_DIRS)
+}
+
+/// [`config_files`] for any `*.d` family that follows the same rules (`sysusers.d(5)` does), given its
+/// directories, highest priority first.
+pub fn config_files_in(root: &Path, dirs: &[&str]) -> Vec<ConfigFile> {
     let mut by_name: BTreeMap<String, ConfigFile> = BTreeMap::new();
-    for dir in CONFIG_DIRS {
-        let Ok(entries) = std::fs::read_dir(under(root, Path::new(dir))) else {
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(under(root, Path::new(*dir))) else {
             continue;
         };
         for e in entries.flatten() {
@@ -49,7 +55,7 @@ pub fn config_files(root: &Path) -> Vec<ConfigFile> {
             if !name.ends_with(".conf") || name.starts_with('.') || by_name.contains_key(&name) {
                 continue;
             }
-            let guest = Path::new(dir).join(&name);
+            let guest = Path::new(*dir).join(&name);
             let host = resolve_in_root(root, &guest);
             // Claimed even when masked: a mask in /etc hides the /usr/lib file of the same name.
             by_name.insert(name, ConfigFile { guest, host });
