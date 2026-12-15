@@ -1,0 +1,28 @@
+--- setup
+mkdir -p $ROOT/v/a $ROOT/v/rm/sub $ROOT/v/zz/s
+echo o > $ROOT/v/a/old; echo x > $ROOT/v/rm/sub/y; echo k > $ROOT/v/rm/keep
+echo 1 > $ROOT/v/zz/f; echo 2 > $ROOT/v/zz/s/g; chmod 600 $ROOT/v/zz/f $ROOT/v/zz/s/g
+--- flags
+--create --remove
+--- file usr/lib/tmpfiles.d/a.conf
+f /v/lnk/file - - - - hi
+L /v/lnk - - - - /nowhere
+d /v/x/ 0700 - - -
+d /v/x 0755 - - -
+d //v/./y 0711 - - -
+d /v/y 0700 - - -
+d /v/same 0750 - - -
+d /v/same 0750 - - -
+f /v/c 0644 - - - 100%%
+L /v/pl - - - - /a/%%/b
+f /v/q - - - - 'quoted arg'
+z /v/zz 0600 - -
+Z /v/zz 0750 - -
+z /v/zz 0640 - -
+f /v/a/new - - - - n
+R /v/a
+D /v/rm 0700 - - -
+r /v/rm/sub/y
+d /v/b-late 0755 - - -
+d /v/b 0755 - - -
+d /v/b/c 0755 - - -
