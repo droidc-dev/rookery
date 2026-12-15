@@ -34,6 +34,7 @@ use rustix::io::Errno;
 use rustix::process::{kill_process, waitpid, Pid, Signal, WaitOptions};
 
 use crate::name::UnitName;
+use crate::service::{KERNEL_SIGMAX, KERNEL_SIGRTMIN};
 
 /// Makes the calling process the subreaper of its descendants (`PR_SET_CHILD_SUBREAPER`).
 ///
@@ -45,10 +46,16 @@ pub fn become_subreaper() -> io::Result<()> {
     Ok(())
 }
 
-/// A signal number as rustix's type: the standard signals by name. Real-time signals aren't
-/// supported (rustix only builds those unchecked).
+/// A signal number as rustix's type: the standard signals by name, and the kernel's real-time
+/// signals (32 to 64, which rustix only builds unchecked).
 #[must_use]
 pub fn signal_from_raw(signal: i32) -> Option<Signal> {
+    if (KERNEL_SIGRTMIN..=KERNEL_SIGMAX).contains(&signal) {
+        // SAFETY: a valid signal number. The C library's own real-time signals (`SIGRTMIN()` is
+        // above 32) are for its use in this process: the `Signal` is only ever sent to a unit's
+        // other processes (`kill`, `pidfd_send_signal`), never raised, consumed or blocked here.
+        return Some(unsafe { Signal::from_raw_unchecked(signal) });
+    }
     Some(match signal {
         1 => Signal::HUP,
         2 => Signal::INT,
@@ -309,7 +316,7 @@ impl Tracker {
     ///
     /// # Errors
     ///
-    /// `ESRCH` for a pid that isn't tracked or is gone, `Unsupported` for a real-time signal, and
+    /// `ESRCH` for a pid that isn't tracked or is gone, `Unsupported` for a number that is no signal, and
     /// what `kill` or `pidfd_send_signal` returns.
     pub fn signal_pid(&self, pid: u32, signal: i32) -> io::Result<()> {
         let tracked = self.procs.get(&pid).ok_or(Errno::SRCH)?;
@@ -853,8 +860,12 @@ mod tests {
         for n in 1..=31 {
             assert_eq!(signal_from_raw(n).map(Signal::as_raw), Some(n));
         }
+        for n in KERNEL_SIGRTMIN..=KERNEL_SIGMAX {
+            assert_eq!(signal_from_raw(n).map(Signal::as_raw), Some(n));
+        }
         assert_eq!(signal_from_raw(0), None);
-        assert_eq!(signal_from_raw(34), None);
+        assert_eq!(signal_from_raw(-1), None);
+        assert_eq!(signal_from_raw(KERNEL_SIGMAX + 1), None);
     }
 
     #[test]
