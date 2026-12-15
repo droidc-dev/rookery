@@ -12,10 +12,6 @@ bindsto-inactive 5 + job bound-late.service start done # by design: not journale
 # Nor the result of a Requisite= check (a verify-active job).
 bindsto-inactive 4 + job skip.service verify-active failed # by design: not journaled by systemd
 
-# A running start job whose unordered requirement fails ends done, not dependency (#39).
-requires-failed 1 + job needs-unordered.service start done # #39
-requires-failed 1 - job needs-unordered.service start dependency # #39
-
 # Automatic restarts have no job, so the one the start limit refuses leaves no failed job (#41).
 start-limit 1 - job crash.service start failed # #41
 start-limit 2 - job crash.service start failed # #41
