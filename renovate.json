@@ -35,6 +35,13 @@
       "groupName": "github actions"
     },
     {
+      "description": "The MSRV job's toolchain pin is the workspace's rust-version, not the latest Rust: change it by hand together with rust-version, never through Renovate",
+      "matchManagers": ["github-actions"],
+      "matchDepTypes": ["uses-with"],
+      "matchDepNames": ["rust"],
+      "enabled": false
+    },
+    {
       "description": "Group Rust crate minor/patch bumps into one PR and automerge it once CI passes",
       "matchManagers": ["cargo"],
       "matchUpdateTypes": ["minor", "patch"],

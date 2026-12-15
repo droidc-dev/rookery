@@ -1,14 +1,20 @@
-> Migrated from droidc `docs/design/systemd-standin.md` at af62ba16519418eeb275a44c78ce36cf2b2e1085; splitting the integration parts is Migration 4 (#27).
+# Rookery: the design of a systemd stand-in
 
-# A systemd stand-in for droidc, shipped as a shim image
+> Moved from droidc `docs/design/systemd-standin.md` (migrated at af62ba16519418eeb275a44c78ce36cf2b2e1085) and split in
+> Migration 4 (#27): this file keeps the engine design. How droidc launches rookery (the stand-in's
+> reasons, the shim image and its binds, the `supervise` hand-over, the `--user-manager` flag, retiring
+> cgshim, the fake-root allow-list wiring) stays in droidc's
+> [`docs/design/systemd-standin.md`](https://github.com/droidc-dev/droidc/blob/main/docs/design/systemd-standin.md).
+> The dates below are those of the original note.
 
 Design note, 2026-11-28. Status: accepted the same day (see "Decisions"); building, starting with the
 unit loader. It follows on from
-[`docs/systemd-on-proot.md`](../systemd-on-proot.md) (the evaluation, "Option B") and replaces that
+[`docs/systemd-on-proot.md`](https://github.com/droidc-dev/droidc/blob/main/docs/systemd-on-proot.md) in droidc (the evaluation, "Option B") and replaces that
 note's step 5 ("decide A vs B") with a concrete plan.
 
 Evidence is labelled as in that note: **verified** (read in droidc's code or run here), **cited** (a
-source says so, not checked against a binary) or **inferred**.
+source says so, not checked against a binary) or **inferred**. Statements marked verified about
+"today" describe droidc as of the note's date, 2026-11-28.
 
 Guiding rule, in Kepler's words: "We should adhere to existing Linux standards wherever possible, like
 XDG and LSB". Here that means: the image's own unit files are the spec of what to run, systemd's
@@ -17,47 +23,15 @@ would have to know about.
 
 ## The idea
 
-`droidc supervise` is a fake PID 1 that starts a user session. Instead of growing it one workaround at a
-time, droidc gets a **stand-in for systemd itself**: a manager that reads the image's real unit files,
-walks the target graph from `default.target` the way systemd does, and serves systemd's public
-interfaces (`org.freedesktop.systemd1` on the bus, `sd_notify`, `LISTEN_FDS`) to everything it starts.
-Distros already describe their services as units, so when a new service turns up it is started from its
-own unit file, not from a new branch in `supervise.rs`.
+A **stand-in for systemd itself**: a manager that reads the image's real unit files, walks the target
+graph from `default.target` the way systemd does, and serves systemd's public interfaces
+(`org.freedesktop.systemd1` on the bus, `sd_notify`, `LISTEN_FDS`) to everything it starts. Distros
+already describe their services as units, so when a new service turns up it is started from its own
+unit file, not from a new branch in droidc's `supervise.rs`.
 
-The stand-in and the other guest-side pieces (cgshim, ifshim, usbshim, the guest droidc) ship as one **shim OCI
-image** that the launcher binds into the guest over the paths the bootc image expects. The bootc image
-itself stays untouched and verifiable.
-
-## What it replaces (verified, from `main` at ebf6715)
-
-Today the guest has no system manager at all and a real `systemd --user` that only runs through an
-`LD_PRELOAD` shim. Each item below is a workaround in droidc's code for something a system manager
-would do from the image's units:
-
-| Workaround today | Where | What a stand-in does instead |
-| --- | --- | --- |
-| Hand-written system bus config; only `org.freedesktop.Flatpak.SystemHelper` is activatable, with `User=` and `SystemdService=` stripped from a copy of its `.service` file | `supervise.rs` `system_bus_config`, `SYSTEM_ACTIVATABLE` | The image's `dbus.service` (system) runs as a unit; `SystemdService=` activation goes to the stand-in's `systemd1`, as on any host |
-| No system units run at all; system services are started one by one (`droidc login1`, `droidc polkit`) | `supervise.rs` `start_system_services`, `start_standin` | System units run from `/usr/lib/systemd/system`; droidc's stand-ins become ordinary units the shim image ships |
-| No `systemd-tmpfiles-setup`: the keeper runs the image's `systemd-tmpfiles --create --boot --prefix=/var` at start, without root on the image's `tmpfiles.d` with owners set to `-` (#48); no `systemd-sysusers` | `boot.rs` `apply_tmpfiles`, `rookery::tmpfiles` | `systemd-tmpfiles-setup.service` and `systemd-sysusers.service` run from their own units, using the image's own binaries |
-| No first boot: the conditions `ConditionFirstBoot=` and `ConditionNeedsUpdate=` are answered by the engine (#18), but nothing sets the marker or runs the units yet. Flatpak never adds the image's `remotes.d` (Flathub) to the system installation (#11) | `boot.rs` `start_flatpak_remotes` runs `flatpak remotes --system` once the system helper can be reached, and Flatpak applies them itself | First-boot units such as `flatpak-preinstall.service` run as units |
-| No `hostname1`, `timedate1`, `locale1` (#51) | not done | The image's `systemd-hostnamed` and friends are bus-activated units; whether they run as the app uid is to be tried (inferred) |
-| Journal sockets bound by droidc, everything dropped; `journalctl` empty (#50) | `journal.rs` | The image's own `systemd-journald` runs as a unit, so `journalctl` reads real journal files. droidc's socket stand-in stays only as the fallback when journald won't start, so logs are never dropped silently |
-| `XDG_SESSION_ID=1`, `XDG_SEAT=seat0` set by hand before the buses start | `supervise.rs` `start_user_services` | login1 creates the session and the user manager gets it from `user@.service`, as pam_systemd does |
-| A cgroup2 filesystem faked by `LD_PRELOAD`: `statfs` magic, `/proc/<pid>/cgroup`, `cgroup.*` files on `mkdir`, `DT_LNK` to `DT_UNKNOWN`, `PR_SET_SECUREBITS` and seccomp reported as done, `/proc/self/fd` exec, `POSIX_SPAWN_SETCGROUP`, `creat()` | `crates/cgshim` | Not needed: the stand-in never uses cgroups (only if it also runs the user instance, see "Two instances") |
-| `/proc` polled every 200 ms to fake membership, `populated` and `cgroup.kill`; ~300 ms a tick under proot, so double-forked daemons sometimes escape | `cgroups.rs` | Process tracking is the manager's own: subreaper, `pidfd`s, `INVOCATION_ID` for strays (same idea, no fake filesystem in between) |
-| `dbus.service` and `dbus-broker.service` aliased to `dbus-daemon.service`, plus drop-ins that run `dbus-daemon` under either name, because `dbus-broker-launch` exits `ENOENT` or `ENOMEDIUM` (#173) | `supervise.rs` `prefer_dbus_daemon` | Unchanged at first (the cause is still unknown); with a stand-in `systemd1` on the bus, dbus-broker's activation path at least has someone to call |
-| `droidc-graphical-session.target` written into `$XDG_RUNTIME_DIR` at start | `supervise.rs` `write_graphical_target` | Shipped as a unit in the shim image |
-| Stale manager state cleared, preload probed and retried (the shim sometimes fails to map on the emulator) | `supervise.rs` `clear_stale_manager_state`, `probe_preload`, `shim_mapped` | Gone with the shim, for the instance the stand-in runs |
-
-What it does **not** replace, so the whack-a-mole doesn't vanish entirely:
-
-- Stand-ins for hardware Android owns: login1's seat, UPower, NetworkManager connectivity, and the
-  planned ones (#79-#83, #85, #96, #101). They still need code, but they become units in the shim image
-  instead of children hard-wired into `supervise`.
-- The PipeWire masking (#66): its cause is PipeWire's Flatpak check reading `/proc/<pid>/root`, not
-  systemd. A drop-in in the shim image can carry the environment PipeWire needs instead of masking.
-- `sudo`/`su`/`pkexec`/`bwrap` and ifshim: unrelated to service management.
-- dbus-broker's `ENOENT`: still to be chased.
+rookery is that manager as a library and, later, a binary. It has no Android-specific code. The rest
+of the original idea (the shim OCI image that binds the guest pieces over the paths a bootc image
+expects, `droidc supervise` starting it) is droidc's side: see droidc's note.
 
 ## Two instances
 
@@ -65,17 +39,9 @@ systemd runs as two managers: the system instance (PID 1) and one user instance 
 (`user@UID.service`). They are the same program and the same unit logic with different search paths
 (cited, `systemd(1)`, `systemd.unit(5)`).
 
-- **System instance: build it.** Nothing runs here today, and real systemd can't, because it insists on
-  being PID 1 with real cgroups and mounts (verified in the earlier note). This is where the stand-in
-  closes the most gaps (#48, #50, #51, the system bus).
-- **User instance: real `systemd --user` on cgshim works today** (verified: Selkie's Emulator GUI job runs
-  Bluefin LTS's GNOME 50 under it and passes). The stand-in can run the user instance too, which is what
-  retires cgshim and `cgroups.rs`.
-
-Decided: one engine, both instances, like systemd. Ship the system instance first. Make the user
-manager selectable (`--user-manager=systemd|droidc`, keeping today's `--systemd` for the real one), and
-flip the default once the stand-in passes the same Emulator GUI job and the tablet. That keeps a working
-session on `main` the whole way.
+Decided: one engine, both instances, like systemd. Which instance droidc runs first, how the user
+manager is selected and when its default flips are droidc's side (see "Decisions", item 1, and
+droidc's note).
 
 ## What the stand-in serves
 
@@ -83,6 +49,7 @@ The spec is what clients actually call, not the whole of systemd. The earlier no
 holds: record `busctl monitor org.freedesktop.systemd1` and `org.freedesktop.login1` during a real GNOME
 login in a VM, and treat that trace as the test. What follows is the expected minimum (inferred from
 GNOME's and libsystemd's use, to be checked against the trace).
+
 
 ### `org.freedesktop.systemd1` (both instances)
 
@@ -108,39 +75,12 @@ If this is served faithfully, the image's own `systemctl`, `systemd-run`, `busct
 unmodified, because they are D-Bus clients. So the shim image should **not** replace them; that
 would be one more thing to keep in step with systemd.
 
-### `org.freedesktop.login1` (system instance)
 
-`droidc login1` already serves one seat, one session and one user (`login1.rs`), including the
-extended session list (`ListSessionsEx`). `ListInhibitors` is empty because `Inhibit` hands out a
-compatibility fd without taking an active lock. Session termination, linger changes and device
-management are unsupported. The stand-in moves into the manager or stays a separate unit; either
-way it will start `user@UID.service` for the session's user, as logind does.
-
-sd-bus clients (`systemctl`, `loginctl`, `hostnamectl` and the other `*ctl` tools) read properties
-with `org.freedesktop.DBus.Properties.GetAll("")`, which the D-Bus specification defines as "every
-interface". zbus's own `Properties` rejects the empty name, so every stand-in covers its objects
-with `dbus_properties::cover` (or serves later ones through `dbus_properties::at`) before claiming its
-name; that replaces `Properties` with one that merges the object's interfaces for an empty name and
-answers a named one as zbus does (#233). The
-`systemd1` objects must be served the same way.
-
-### Which target, and how droidc adjusts it
-
-The stand-in reaches the image's own `default.target` (`graphical.target` on Bluefin), as systemd does.
-Units that can't run here are not edited in the image; droidc changes them only through the standard
-override points (cited, `systemd.unit(5)`):
-
-- **Drop-ins** (`<unit>.d/*.conf`) shipped in the shim image under `/usr/lib/droidc/units/system` and
-  `/usr/lib/droidc/units/user`, for units that need a different environment, ordering or `ExecStart`
-  here. Example: the PipeWire environment from #66 instead of a mask.
-- **Masks** (`/dev/null` symlinks) and per-start drop-ins written to `/run/systemd/system` and
-  `/run/systemd/user` at start, for units that must not run at all (GDM, whose job droidc's session
-  already does; hardware services with no hardware). Many hardware units already skip themselves through
-  `ConditionVirtualization=` once the stand-in answers `container` (inferred; the inventory will show
-  how many).
-
-The shim image's list of drop-ins and masks is the record of everything droidc changes about an image's
-boot, in one reviewable place.
+The `org.freedesktop.DBus.Properties.GetAll("")` call that sd-bus clients make (`systemctl`, `loginctl`,
+`hostnamectl` and the other `*ctl` tools) means "every interface" in the D-Bus specification. zbus's
+own `Properties` rejects the empty name, so the `systemd1` objects must be served with a `Properties`
+that merges the object's interfaces for an empty name and answers a named one as zbus does (droidc
+#233 did this for its other stand-ins with `dbus_properties::cover`).
 
 ### Units: phase 1
 
@@ -232,6 +172,7 @@ status --json` gets a count of units with ignored options, and `systemctl show -
 property returns its parsed value, so tools that read it don't break. A strict mode
 (`DROIDC_SYSTEMD_STRICT=1`) fails units that use ignored sandboxing options, for testing.
 
+
 ## Process tracking without cgroups
 
 Reuses what `cgroups.rs` and `supervise.rs` already learned, without the fake filesystem:
@@ -247,7 +188,8 @@ Reuses what `cgroups.rs` and `supervise.rs` already learned, without the fake fi
 
 The same hole as today remains: a daemon that clears its environment and double-forks escapes.
 
-### Reaping orphans nobody claims (open, to decide before wiring)
+
+### Reaping orphans nobody claims (decided: option A)
 
 What exists (verified, `rookery::track` on `main` after #306 and #307): the tracker reaps only the
 pids it tracks, each with `waitpid(pid, WNOHANG)`, never `waitpid(-1)`. A process re-parented to the
@@ -308,7 +250,18 @@ processes the test starts itself. B′ is the fallback if step 4 has to run the 
 `supervise` first; it should be built as a routing layer that A can drop later, not as a second
 reaping policy inside the tracker. Plain B is not recommended.
 
-## Writing it: Rust in droidc, not an adopted project
+**Decided, 2026-12-09, by the maintainer on droidc#129 (the options above were written up in droidc#308):
+option A.** The stand-in runs as its own manager process, set as a child subreaper
+(`PR_SET_CHILD_SUBREAPER`), so every orphan below it reparents to it. It peeks with
+`waitid(P_ALL, WEXITED | WNOHANG | WNOWAIT)`. A pid the tracker owns is left for the tracker's
+`waitpid(pid)`, so exit statuses reach the lifecycle; an unknown pid is reaped by pid and its status
+discarded, with a debug line. Fallback B′ (the host supervisor's `wait(-1)` routes statuses) only if
+wiring has to run inside `supervise` first. Plain B is rejected. The implementation is tracked in #1,
+with its done-when list (a double-forking grandchild leaves no zombie and no tracked status is lost;
+racing exits of tracked and untracked children; `waitid` with `WNOWAIT` checked under Android and
+proot).
+
+## Writing it: Rust, not an adopted project
 
 **Prior art** (none of it runs unmodified GNOME here):
 
@@ -321,90 +274,29 @@ reaping policy inside the tracker. Plain B is not recommended.
 | genie / bottle-imp, subsystemctl, wsl-distrod | Real systemd in a PID namespace on WSL | Needs namespaces, which Android apps don't get. WSL later added native systemd, which is the "real kernel" baseline (Option F in the earlier note) |
 | Chimera Linux (dinit + turnstile), DroidDeck | GNOME without systemd, by rewriting units or replacing services with scripts | Not unmodified images; what we're trying not to do |
 
-**Recommendation: write it in Rust inside droidc** (inferred from the above and the code):
+**Recommendation: write it in Rust, in the droidc workspace at first** (inferred from the above and the code):
 
 - The guest droidc is already a static musl binary bound into the guest, and already speaks D-Bus with
   `zbus` (`login1.rs`, `polkit.rs`, `upower.rs`, `network.rs`). A static PID 1 doesn't depend on the
   image's libc, so it needs no preload and survives images droidc has never seen.
 - Keep droidc MIT: implement from the man pages and D-Bus documentation, not from systemd's LGPL source.
   Check licences before borrowing anything from the projects above.
-- A new crate in the droidc workspace (decided: `crates/rookery`), broken out into its own repository later only if that turns out to be warranted. It has no
+- A new crate in the droidc workspace (decided: `crates/rookery`), broken out into its own repository later only if that turns out to be warranted (it has since been: this repository, Migration 1 to 5, #30). It has no
   Android-specific code, so it can be tested on a plain Linux CI runner against real unit files and, as a **differential test**, against real systemd
   running the same units in a container with namespaces: same transactions, same `ActiveState`
   sequence, same `systemctl show` output for the supported properties.
 
-## The shim image
 
-The guest pieces droidc brings become one OCI artifact, bound in at launch.
+## Naming
 
-### What it contains and where it binds
+Rookery, a seal name to match the images (decided 2026-11-28, "Decisions", item 6). The crate is
+`crates/rookery`. The name also fits running droidc as a Kubernetes node later (droidc#140).
 
-| Path in the guest | What | Today |
-| --- | --- | --- |
-| `/usr/lib/systemd/systemd` and `/usr/sbin/init` | the stand-in (system instance; the user instance too once selected, since `user@.service` runs `/usr/lib/systemd/systemd --user`) | not bound |
-| `/usr/bin/droidc` | the guest droidc | bound by the launcher (`libdroidc-guest.so`) |
-| `/usr/bin/sudo`, `/usr/bin/su`, `/usr/bin/pkexec`, `/usr/bin/bwrap` | droidc by `argv[0]` | bound by the launcher (the shell spec's `shims`) |
-| `/usr/lib/droidc/` | `cgshim.so` (while the real user manager is used), `ifshim.so`, `usbshim.so` | provided by Selkie |
-| `/usr/lib/droidc/units/system`, `/usr/lib/droidc/units/user` | droidc's own units: login1, polkit, upower, network stand-ins, `droidc-graphical-session.target`, drop-ins for image units that need different environment here | generated at runtime or hard-wired |
-| `/run/systemd/system`, `/run/systemd/user` | runtime drop-ins and masks the stand-in writes at start | written into `$XDG_RUNTIME_DIR/systemd/user` |
+## Plan (engine steps)
 
-The image's `systemctl`, `loginctl`, `busctl`, `systemd-run`, `systemd-tmpfiles` and `systemd-sysusers`
-stay the image's own (see above). This differs from the first sketch, which bound over `systemctl` and
-`loginctl` too: they are D-Bus clients, and serving the API is the standard way to make them work.
+The numbering is that of the original plan; steps 5 and 6 (the shim image and the user instance as
+`user@.service`) are droidc's, in its note.
 
-Units in the shim image reach the manager through the standard search path, not by writing into the
-image's `/usr`: the stand-in adds `/usr/lib/droidc/units/*` to its path the way systemd honours
-`$SYSTEMD_UNIT_PATH` (cited, `systemd.unit(5)`; a trailing `:` keeps the defaults). Overrides of image
-units are drop-ins in `/run/systemd/*`, which outranks `/usr/lib` (cited, same page).
-
-### No overlayfs: binds only
-
-Without user namespaces there is no overlayfs and no merged layer (verified for Android apps in the
-earlier note). Shims are proot (or bwrap) binds of single files and directories. Binds replace binaries
-fine, but two artifacts can't both add files to the same directory: a bind over `/usr/share/vulkan/icd.d`
-hides the image's own files there.
-
-So every artifact follows one rule: **own a directory under `/usr/lib/droidc/<artifact>/`, bind single
-files at standard paths, and reach shared directories through the search paths their loaders already
-have.** Each standard already offers one:
-
-- systemd units: the unit search path above.
-- D-Bus services: a `<servicedir>` or `<includedir>` in the bus config, or `XDG_DATA_DIRS`
-  (`dbus-1/services` is looked up there for the session bus, cited, D-Bus specification).
-- Vulkan drivers (#108): `VK_ADD_DRIVER_FILES` adds ICD JSON files on top of the system ones (cited,
-  Vulkan loader docs); glvnd EGL: `__EGL_VENDOR_LIBRARY_DIRS` (replaces, so list the image's directory
-  too) (cited, libglvnd docs).
-- Desktop entries, icons, schemas: `XDG_DATA_DIRS`, per the XDG Base Directory spec.
-- Libraries: `RPATH`/`LD_LIBRARY_PATH` scoped to the units that need them, never a global bind over
-  `/usr/lib64`.
-
-Where no search path exists, droidc can build a merged view itself at unpack time: a directory under
-`/run/droidc/merged/<path>` of symlinks to the image's files plus the artifact's, bound over the image
-path. That is a last resort, because it hides later changes the image makes to that directory until the
-next start.
-
-### One "layer an artifact into the guest" path
-
-This shape is shared with two other planned artifacts, so droidc gets one mechanism for all three:
-
-- **GPU drivers** (#108): capability annotations pick the artifact; its files land under
-  `/usr/lib/droidc/gpu-<id>/` and are reached through the loader variables above.
-- **droidc itself** (#126, droidc-dev/Selkie#157): the guest droidc, `cgshim.so` and `ifshim.so` are
-  already listed there as part of the engine artifact. The shim image is the guest half of that
-  artifact, or the same artifact with a guest layer. Its compatibility annotation should carry the
-  emulated systemd interface version, next to the host-link protocol version.
-- **The shim image** (this note).
-
-Mechanism (inferred, to be settled in #126): each artifact is an OCI artifact manifest with an
-`artifactType` under the droidc-dev namespace, standard `org.opencontainers.image.*` annotations, verified
-with the same trust policy as images (#62), unpacked once per digest under `<root>/artifacts/<digest>/`,
-and carrying a small `binds.json` (guest path, artifact path, file or directory) plus the environment it
-adds. The launcher's shell spec, which already has `shims` and `systemd.binds`, gets those binds and
-environment from the artifacts the container uses instead of from code. Artifact binds may only target
-paths under `/usr/lib/droidc/`, the explicit init paths, and the four spawner shims, and a clash between
-two artifacts on one path is an error at start, not a silent win.
-
-## Plan
 
 1. Inventory the image (the earlier note's step 2, `measure-bluefin.yml`): every unit in the default and
    graphical targets with its options, so the phase 1 list is checked, not guessed. Record the
@@ -416,10 +308,6 @@ two artifacts on one path is an error at start, not a silent win.
 4. `systemd1` on the system bus, plus `/run/systemd/private`. Run it as the system instance in place of
    `start_system_services`, with login1, polkit and the host-link stand-ins as units, and the image's
    `systemd-journald` (on the fake-root allow-list). Closes #48 and #50, and likely #51.
-5. Shim image: build it in droidc's release, bind it through the shell spec's existing lists, then move
-   those lists to the shared artifact path when #126 lands.
-6. User instance: run the stand-in as `user@.service`, add socket activation, pass the Emulator GUI job
-   and the tablet with it, then make it the default and retire cgshim and `cgroups.rs`.
 
 ## Decisions
 
@@ -440,9 +328,17 @@ Settled by Kepler on 2026-11-28, answering this note's open questions:
 6. **Name:** Rookery, a seal name to match the images. The crate is `crates/rookery`. The name also
    fits running droidc as a Kubernetes node later (#140).
 
+Items 1 to 4 are about how droidc runs and adjusts the stand-in; droidc's note keeps them next to the
+wiring they govern. Issue numbers without a repository in this list are droidc's.
+
+Settled later:
+
+7. **Orphan reaping: option A** (2026-12-09, by the maintainer on droidc#129; see "Reaping orphans
+   nobody claims (decided: option A)"). Tracked in #1.
+
 ## Sources
 
-- [`docs/systemd-on-proot.md`](../systemd-on-proot.md), and its sources
+- [`docs/systemd-on-proot.md`](https://github.com/droidc-dev/droidc/blob/main/docs/systemd-on-proot.md) in droidc, and its sources
 - `systemd(1)`, `systemd.unit(5)`, `systemd.service(5)`, `systemd.exec(5)`, `org.freedesktop.systemd1(5)`,
   `org.freedesktop.login1(5)`, `sd_notify(3)`, `sd_listen_fds(3)`
 - [systemd: Interface Portability and Stability](https://systemd.io/PORTABILITY_AND_STABILITY/)
@@ -454,6 +350,3 @@ Settled by Kepler on 2026-11-28, answering this note's open questions:
 - [genie](https://github.com/arkane-systems/genie), [bottle-imp](https://github.com/arkane-systems/bottle-imp),
   [subsystemctl](https://github.com/sorah/subsystemctl)
 - [D-Bus Specification](https://dbus.freedesktop.org/doc/dbus-specification.html)
-- [Vulkan loader: driver interface](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md),
-  [libglvnd EGL ICD loading](https://gitlab.freedesktop.org/glvnd/libglvnd/-/blob/master/src/EGL/icd_enumeration.md)
-- [XDG Base Directory Specification](https://specifications.freedesktop.org/basedir-spec/latest/)

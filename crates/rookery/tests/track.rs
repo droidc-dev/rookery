@@ -187,5 +187,30 @@ fn tracking_real_processes() {
         ]
     );
     assert_eq!(t.signal(&b, 9), 0);
+
+    // A real-time signal, by the number this C library gives `SIGRTMIN+1` and `SIGRTMAX`: its
+    // default action ends the process, and it is reported as the signal it died of.
+    let (min, max) = rookery::service::rt_range();
+    for (i, sig) in [min + 1, max].into_iter().enumerate() {
+        let r = n(&format!("rt{i}.service"));
+        let id = format!("rt{i}");
+        let pid = exec::spawn(&sh("exec sleep 30", &id)).unwrap();
+        cleanup.0.push(pid);
+        t.track(&r, pid, Some(&id));
+        assert_eq!(t.signal(&r, sig), 1, "signal {sig}");
+        let events = poll_until(&mut t, |e| gone(e, &r));
+        assert_eq!(
+            events,
+            [
+                Event::Exited {
+                    unit: r.clone(),
+                    pid,
+                    code: None,
+                    signal: Some(sig)
+                },
+                Event::Gone(r.clone())
+            ]
+        );
+    }
     let _ = std::fs::remove_dir_all(dir);
 }

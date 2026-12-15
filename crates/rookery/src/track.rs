@@ -40,6 +40,7 @@ use rustix::io::Errno;
 use rustix::process::{kill_process, waitpid, Pid, Signal, WaitOptions};
 
 use crate::name::UnitName;
+use crate::service::{KERNEL_SIGMAX, KERNEL_SIGRTMIN};
 
 /// Makes the calling process the subreaper of its descendants (`PR_SET_CHILD_SUBREAPER`).
 ///
@@ -58,10 +59,16 @@ const MAX_ORPHANS_PER_POLL: usize = 1024;
 /// one (see [`Tracker::reap_unclaimed`]) before it leaves the rest for the next poll.
 const MAX_PEEK_ROUNDS: usize = 3;
 
-/// A signal number as rustix's type: the standard signals by name. Real-time signals aren't
-/// supported (rustix only builds those unchecked).
+/// A signal number as rustix's type: the standard signals by name, and the kernel's real-time
+/// signals (32 to 64, which rustix only builds unchecked).
 #[must_use]
 pub fn signal_from_raw(signal: i32) -> Option<Signal> {
+    if (KERNEL_SIGRTMIN..=KERNEL_SIGMAX).contains(&signal) {
+        // SAFETY: a valid signal number. The C library's own real-time signals (`SIGRTMIN()` is
+        // above 32) are for its use in this process: the `Signal` is only ever sent to a unit's
+        // other processes (`kill`, `pidfd_send_signal`), never raised, consumed or blocked here.
+        return Some(unsafe { Signal::from_raw_unchecked(signal) });
+    }
     Some(match signal {
         1 => Signal::HUP,
         2 => Signal::INT,
@@ -362,7 +369,7 @@ impl Tracker {
     ///
     /// # Errors
     ///
-    /// `ESRCH` for a pid that isn't tracked or is gone, `Unsupported` for a real-time signal, and
+    /// `ESRCH` for a pid that isn't tracked or is gone, `Unsupported` for a number that is no signal, and
     /// what `kill` or `pidfd_send_signal` returns.
     pub fn signal_pid(&self, pid: u32, signal: i32) -> io::Result<()> {
         let tracked = self.procs.get(&pid).ok_or(Errno::SRCH)?;
@@ -566,31 +573,61 @@ impl Tracker {
     }
 }
 
+/// The kernel's `siginfo_t` (128 bytes on every Linux and Android architecture), as `waitid` fills
+/// it in: `si_signo`, `si_errno` and `si_code`, then the union whose `SIGCHLD` member starts with
+/// `si_pid`. The union holds pointers, so it starts at the pointer size's alignment: offset 16 on
+/// 64-bit targets, 12 on 32-bit ones.
+#[repr(C, align(8))]
+struct SigInfo([u8; 128]);
+
+impl SigInfo {
+    fn pid(&self) -> i32 {
+        let at = if cfg!(target_pointer_width = "64") {
+            16
+        } else {
+            12
+        };
+        i32::from_ne_bytes(self.0[at..at + 4].try_into().expect("four bytes"))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+extern "C" {
+    /// `int waitid(idtype_t, id_t, siginfo_t *, int)`, for the one thing rustix's `waitid` doesn't
+    /// give: the pid it found (`WaitIdStatus` has no accessor for it), so the peek can leave a
+    /// tracked child alone. `P_ALL` is 0.
+    fn waitid(idtype: u32, id: u32, info: *mut SigInfo, options: i32) -> i32;
+}
+
 /// The pid of a child of the process that has exited and not been waited for yet, without waiting
 /// for it: `waitid(P_ALL, WEXITED | WNOHANG | WNOWAIT)`. `None` when there is none, or no children.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn peek_exited() -> io::Result<Option<u32>> {
-    // SAFETY: `siginfo_t` is plain data, valid when zeroed; `waitid` writes into it. The pointer
-    // is to a local that outlives the call.
-    let (result, pid) = unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        let result = libc::waitid(
-            libc::P_ALL,
-            0,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        );
-        (result, info.si_pid())
-    };
+    use rustix::process::WaitIdOptions;
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    let mut info = SigInfo([0; 128]);
+    // SAFETY: `info` is a writable, zeroed buffer of the size of the kernel's `siginfo_t`, which is
+    // what `waitid` writes into, and it outlives the call.
+    let result = unsafe { waitid(0, 0, &mut info, options.bits() as i32) };
     if result == -1 {
         let error = io::Error::last_os_error();
-        return match error.raw_os_error() {
-            // No children at all; or interrupted, and the next poll looks again.
-            Some(libc::ECHILD | libc::EINTR) => Ok(None),
-            _ => Err(error),
+        let errno = error.raw_os_error();
+        // No children at all; or interrupted, and the next poll looks again.
+        return if errno == Some(Errno::CHILD.raw_os_error())
+            || errno == Some(Errno::INTR.raw_os_error())
+        {
+            Ok(None)
+        } else {
+            Err(error)
         };
     }
     // With `WNOHANG` and nothing waitable, `waitid` succeeds and leaves `si_pid` zero.
-    Ok(u32::try_from(pid).ok().filter(|pid| *pid != 0))
+    Ok(u32::try_from(info.pid()).ok().filter(|pid| *pid != 0))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn peek_exited() -> io::Result<Option<u32>> {
+    Ok(None)
 }
 
 /// A pidfd for `pid`, where the kernel (and proot) allow one.
@@ -967,8 +1004,12 @@ mod tests {
         for n in 1..=31 {
             assert_eq!(signal_from_raw(n).map(Signal::as_raw), Some(n));
         }
+        for n in KERNEL_SIGRTMIN..=KERNEL_SIGMAX {
+            assert_eq!(signal_from_raw(n).map(Signal::as_raw), Some(n));
+        }
         assert_eq!(signal_from_raw(0), None);
-        assert_eq!(signal_from_raw(34), None);
+        assert_eq!(signal_from_raw(-1), None);
+        assert_eq!(signal_from_raw(KERNEL_SIGMAX + 1), None);
     }
 
     #[test]
