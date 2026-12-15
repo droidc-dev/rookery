@@ -573,61 +573,31 @@ impl Tracker {
     }
 }
 
-/// The kernel's `siginfo_t` (128 bytes on every Linux and Android architecture), as `waitid` fills
-/// it in: `si_signo`, `si_errno` and `si_code`, then the union whose `SIGCHLD` member starts with
-/// `si_pid`. The union holds pointers, so it starts at the pointer size's alignment: offset 16 on
-/// 64-bit targets, 12 on 32-bit ones.
-#[repr(C, align(8))]
-struct SigInfo([u8; 128]);
-
-impl SigInfo {
-    fn pid(&self) -> i32 {
-        let at = if cfg!(target_pointer_width = "64") {
-            16
-        } else {
-            12
-        };
-        i32::from_ne_bytes(self.0[at..at + 4].try_into().expect("four bytes"))
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-extern "C" {
-    /// `int waitid(idtype_t, id_t, siginfo_t *, int)`, for the one thing rustix's `waitid` doesn't
-    /// give: the pid it found (`WaitIdStatus` has no accessor for it), so the peek can leave a
-    /// tracked child alone. `P_ALL` is 0.
-    fn waitid(idtype: u32, id: u32, info: *mut SigInfo, options: i32) -> i32;
-}
-
 /// The pid of a child of the process that has exited and not been waited for yet, without waiting
 /// for it: `waitid(P_ALL, WEXITED | WNOHANG | WNOWAIT)`. `None` when there is none, or no children.
-#[cfg(any(target_os = "linux", target_os = "android"))]
 fn peek_exited() -> io::Result<Option<u32>> {
-    use rustix::process::WaitIdOptions;
-    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-    let mut info = SigInfo([0; 128]);
-    // SAFETY: `info` is a writable, zeroed buffer of the size of the kernel's `siginfo_t`, which is
-    // what `waitid` writes into, and it outlives the call.
-    let result = unsafe { waitid(0, 0, &mut info, options.bits() as i32) };
+    // SAFETY: `siginfo_t` is plain data, valid when zeroed; `waitid` writes into it. The pointer
+    // is to a local that outlives the call.
+    let (result, pid) = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let result = libc::waitid(
+            libc::P_ALL,
+            0,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        (result, info.si_pid())
+    };
     if result == -1 {
         let error = io::Error::last_os_error();
-        let errno = error.raw_os_error();
-        // No children at all; or interrupted, and the next poll looks again.
-        return if errno == Some(Errno::CHILD.raw_os_error())
-            || errno == Some(Errno::INTR.raw_os_error())
-        {
-            Ok(None)
-        } else {
-            Err(error)
+        return match error.raw_os_error() {
+            // No children at all; or interrupted, and the next poll looks again.
+            Some(libc::ECHILD | libc::EINTR) => Ok(None),
+            _ => Err(error),
         };
     }
     // With `WNOHANG` and nothing waitable, `waitid` succeeds and leaves `si_pid` zero.
-    Ok(u32::try_from(info.pid()).ok().filter(|pid| *pid != 0))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn peek_exited() -> io::Result<Option<u32>> {
-    Ok(None)
+    Ok(u32::try_from(pid).ok().filter(|pid| *pid != 0))
 }
 
 /// A pidfd for `pid`, where the kernel (and proot) allow one.
