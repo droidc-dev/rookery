@@ -3,22 +3,29 @@
 //! the file system; [`crate::tmpfiles_apply`] carries the plan out.
 //!
 //! The merge rules were measured against systemd 262 (`tests/tmpfiles/*.fixture`, recorded from
-//! `systemd-tmpfiles --root=`):
+//! `systemd-tmpfiles --root=`) and read from its `tmpfiles.c`:
 //!
 //! - A line with `!` is read only with `--boot`, before anything else is decided.
-//! - Of several lines for one path, the first (in file order, files by name) is used and the rest are
-//!   ignored with a warning. `z` and `Z` lines are the exception: each one applies, in file order.
-//! - Paths are processed in sorted order; for one path, its lines in file order. With both `--create`
-//!   and `--remove`, an item removes before it creates, so `D /dir` followed by `f /dir/file` leaves
-//!   the file.
+//! - Paths are simplified when read (`//`, `/./` and a trailing `/` go), so `/v/x/` and `/v/x` are one
+//!   path. Of several lines for one path, the first (in file order, files by name) is used and the
+//!   rest are ignored with a warning, unless a line says the same again (that is not a conflict, and
+//!   is dropped without a warning). `z` and `Z` lines are the exception: each one applies.
+//! - Paths are not sorted: they are processed in the order of their first line. A path whose parent
+//!   (the closest path above it that has a line) has a line is processed after that parent when
+//!   creating, and before it when removing. For one path, the lines that make it come first, then the
+//!   `Z` lines, then the `z` lines, each in file order.
+//! - With both `--create` and `--remove`, everything is removed first and then everything is created,
+//!   so `D /dir` followed by `f /dir/file` leaves the file, and so does `f /dir/file` followed by
+//!   `D /dir`.
 //! - A line that can't be read is skipped with a warning and the rest carries on.
 //!
 //! Only `d D f F L r R z Z` (with `+`, `!` and `-`) are understood; any other line is skipped with a
-//! warning, and so is a glob, a specifier other than `%%`, or a mode other than octal. User, group and
-//! age columns are ignored: the one user of the guest owns everything, as in
-//! [`crate::tmpfiles::without_ownership`].
+//! warning, and so is a glob, a specifier other than `%%`, or a mode other than octal. Specifiers are
+//! expanded where systemd expands them: in the path, and in the argument of `f`, `F` and `L` (so a
+//! link's target and a file's content). User, group and age columns are ignored: the one user of the
+//! guest owns everything, as in [`crate::tmpfiles::without_ownership`].
 
-use std::collections::BTreeSet;
+use std::collections::HashMap;
 
 use crate::tmpfiles::field_spans;
 
@@ -152,30 +159,53 @@ fn parse_line(line: &str, at: &str) -> Result<Item, String> {
     if path.contains(['*', '?', '[']) {
         return Err(format!("path '{path}' is a glob, which is not supported"));
     }
-    item.path = specifiers(&path)?;
+    item.path = simplify(&specifiers(&path)?);
     if !item.path.starts_with('/') {
         return Err(format!("path '{}' is not absolute", item.path));
     }
     if let Some(m) = field(2) {
         let m = unquote(m)?;
+        // Octal digits only: `from_str_radix` would accept a leading `+`, which systemd refuses.
         item.mode = Some(
-            u32::from_str_radix(&m, 8)
-                .ok()
+            Some(&m)
+                .filter(|m| !m.is_empty() && m.bytes().all(|b| (b'0'..=b'7').contains(&b)))
+                .and_then(|m| u32::from_str_radix(m, 8).ok())
                 .filter(|m| *m <= 0o7777)
                 .ok_or_else(|| format!("invalid mode '{m}'"))?,
         );
     }
-    // The argument is the rest of the line, after the age.
+    // The argument is the rest of the line, after the age, as it is written: quotes are not taken
+    // off it, as systemd leaves them. Only `f`, `F` and `L` have one that is used, and it is where
+    // systemd expands specifiers.
     if let Some(end) = spans.get(5).map(|r| r.end) {
         let rest = line[end..].trim();
         if !rest.is_empty() && rest != "-" {
-            item.argument = Some(unquote(rest)?);
+            let rest = unescape(rest)?;
+            item.argument = Some(if matches!(item.kind, Kind::File | Kind::Link) {
+                specifiers(&rest)?
+            } else {
+                rest
+            });
         }
     }
     Ok(item)
 }
 
-/// `%%` is the only specifier understood.
+/// `path` with repeated and trailing slashes and `.` components removed, as `path_simplify()` does;
+/// `..` is left alone.
+fn simplify(path: &str) -> String {
+    let parts: Vec<&str> = path
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    match (path.starts_with('/'), parts.is_empty()) {
+        (true, true) => "/".into(),
+        (true, false) => format!("/{}", parts.join("/")),
+        (false, _) => parts.join("/"),
+    }
+}
+
+/// `%%` is the only specifier understood; any other is an error, as an unknown one is in systemd.
 fn specifiers(s: &str) -> Result<String, String> {
     let mut out = String::new();
     let mut chars = s.chars();
@@ -193,6 +223,15 @@ fn specifiers(s: &str) -> Result<String, String> {
 
 /// A field with its quotes taken off and its C escapes (`\n`, `\t`, `\\`, `\"`, `\'`, `\ `) resolved.
 fn unquote(s: &str) -> Result<String, String> {
+    unescape_with(s, true)
+}
+
+/// `s` with its C escapes resolved and its quotes left as they are.
+fn unescape(s: &str) -> Result<String, String> {
+    unescape_with(s, false)
+}
+
+fn unescape_with(s: &str, quotes: bool) -> Result<String, String> {
     let mut out = String::new();
     let mut quote = None;
     let mut chars = s.chars();
@@ -205,7 +244,7 @@ fn unquote(s: &str) -> Result<String, String> {
                 e @ ('\\' | '"' | '\'' | ' ') => e,
                 e => return Err(format!("unknown escape '\\{e}'")),
             }),
-            (None, '"' | '\'') => quote = Some(c),
+            (None, '"' | '\'') if quotes => quote = Some(c),
             (Some(q), c) if c == q => quote = None,
             _ => out.push(c),
         }
@@ -216,34 +255,120 @@ fn unquote(s: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// The lines for one path.
+struct Group<'a> {
+    path: &'a str,
+    items: Vec<&'a Item>,
+    /// The closest path above this one that has a line.
+    parent: Option<usize>,
+    children: Vec<usize>,
+}
+
+/// Whether `new` can follow `old` for one path: lines that only adjust (`z`, `Z`) always can, and
+/// two lines that make the path must say the same.
+fn compatible(old: &Item, new: &Item) -> bool {
+    old.kind.adjusts() || new.kind.adjusts() || same_line(old, new)
+}
+
 /// The steps for `items` under `options`, and a warning for each duplicate line left out. `items` are
 /// all the lines of all the files, in the order the files are read.
 pub fn plan(items: &[Item], options: Options) -> (Vec<Step>, Vec<String>) {
     let mut warnings = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut kept: Vec<&Item> = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
+    let mut index: HashMap<&str, usize> = HashMap::new();
     for item in items.iter().filter(|i| options.boot || !i.boot_only) {
-        if !item.kind.adjusts() && !seen.insert(item.path.as_str()) {
+        let at = *index.entry(item.path.as_str()).or_insert_with(|| {
+            groups.push(Group {
+                path: item.path.as_str(),
+                items: Vec::new(),
+                parent: None,
+                children: Vec::new(),
+            });
+            groups.len() - 1
+        });
+        let group = &mut groups[at];
+        if !group.items.iter().all(|old| compatible(old, item)) {
             warnings.push(format!(
                 "{}: duplicate line for path \"{}\", ignoring",
                 item.origin, item.path
             ));
+        } else if group.items.iter().any(|old| same_line(old, item)) {
+            // Said again: nothing to do twice.
         } else {
-            kept.push(item);
+            group.items.push(item);
         }
     }
-    // Stable, so one path keeps its lines in file order.
-    kept.sort_by(|a, b| a.path.cmp(&b.path));
-    let mut steps = Vec::new();
-    for item in kept {
-        if options.remove && item.kind.removes() {
-            steps.push(Step::Remove(item.clone()));
+    for group in &mut groups {
+        // What makes the path, then `Z`, then `z`; lines of one kind keep their order.
+        group.items.sort_by_key(|i| match i.kind {
+            Kind::ModeAll => 1,
+            Kind::Mode => 2,
+            _ => 0,
+        });
+    }
+    for g in 0..groups.len() {
+        let mut path = groups[g].path;
+        while let Some(cut) = path.rfind('/') {
+            path = &path[..cut];
+            let parent = if path.is_empty() { "/" } else { path };
+            if let Some(&p) = index.get(parent) {
+                groups[g].parent = Some(p);
+                groups[p].children.push(g);
+                break;
+            }
+            if path.is_empty() {
+                break;
+            }
         }
-        if options.create && item.kind.creates() {
-            steps.push(Step::Create(item.clone()));
+    }
+    let mut steps = Vec::new();
+    // Everything is removed before anything is created, and a path's children go before it.
+    if options.remove {
+        let mut done = vec![false; groups.len()];
+        for g in 0..groups.len() {
+            remove_group(&groups, g, &mut done, &mut steps);
+        }
+    }
+    if options.create {
+        let mut done = vec![false; groups.len()];
+        for g in 0..groups.len() {
+            create_group(&groups, g, &mut done, &mut steps);
         }
     }
     (steps, warnings)
+}
+
+/// Lines for one path that say the same, whatever file and line they came from.
+fn same_line(a: &Item, b: &Item) -> bool {
+    (a.kind, a.force, a.mode, &a.argument) == (b.kind, b.force, b.mode, &b.argument)
+}
+
+fn remove_group(groups: &[Group], g: usize, done: &mut [bool], steps: &mut Vec<Step>) {
+    if std::mem::replace(&mut done[g], true) {
+        return;
+    }
+    for &child in &groups[g].children {
+        remove_group(groups, child, done, steps);
+    }
+    for item in &groups[g].items {
+        if item.kind.removes() {
+            steps.push(Step::Remove((*item).clone()));
+        }
+    }
+}
+
+fn create_group(groups: &[Group], g: usize, done: &mut [bool], steps: &mut Vec<Step>) {
+    if std::mem::replace(&mut done[g], true) {
+        return;
+    }
+    if let Some(parent) = groups[g].parent {
+        create_group(groups, parent, done, steps);
+    }
+    for item in &groups[g].items {
+        if item.kind.creates() {
+            steps.push(Step::Create((*item).clone()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -276,14 +401,25 @@ mod tests {
             (Kind::File, true, true, None)
         );
         assert_eq!(i.argument.as_deref(), Some("one\ntwo three"));
-        // F is f+, the argument keeps its quotes' content, and missing columns are `-`.
+        // F is f+, the quotes of the mode are taken off and those of the argument are not (systemd
+        // writes them), and missing columns are `-`.
         let i = one("F /v/F \"0600\" - - - 'a b'").unwrap();
         assert_eq!((i.kind, i.force, i.mode), (Kind::File, true, Some(0o600)));
-        assert_eq!(i.argument.as_deref(), Some("a b"));
+        assert_eq!(i.argument.as_deref(), Some("'a b'"));
+        assert_eq!(
+            one("f /v/F - - - - \"a b\" c").unwrap().argument.as_deref(),
+            Some("\"a b\" c")
+        );
         let i = one("r /v/x").unwrap();
         assert_eq!((i.kind, i.mode, i.argument), (Kind::Remove, None, None));
         assert_eq!(one("d \"/v/quo ted\" 0755").unwrap().path, "/v/quo ted");
         assert_eq!(one("d /v/x%%y").unwrap().path, "/v/x%y");
+        // Paths are simplified, as systemd does, so the same path is the same path.
+        for p in ["/v/x/", "//v//x", "/v/./x", "/v/x/.", "/v/x//./"] {
+            assert_eq!(one(&format!("d {p}")).unwrap().path, "/v/x", "{p}");
+        }
+        assert_eq!(one("d /").unwrap().path, "/");
+        assert_eq!(one("d /v/../x").unwrap().path, "/v/../x");
         assert_eq!(
             one("L /v/l - - - - /t").unwrap().argument.as_deref(),
             Some("/t")
@@ -302,6 +438,18 @@ mod tests {
             ("d /v/x b", "invalid mode 'b'"),
             ("d /v/x 0999", "invalid mode '0999'"),
             ("d /v/x 17777", "invalid mode '17777'"),
+            ("d /v/x +755", "invalid mode '+755'"),
+            ("d /v/x -755", "invalid mode '-755'"),
+            ("d /v/x 0x1ed", "invalid mode '0x1ed'"),
+            ("f /v/x - - - - %t", "specifier in '%t' is not supported"),
+            (
+                "L /v/x - - - - /run/%t/y",
+                "specifier in '/run/%t/y' is not supported",
+            ),
+            (
+                "f /v/x - - - - 100%",
+                "specifier in '100%' is not supported",
+            ),
             ("d \"/v/x", "an unterminated quote"),
             ("f /v/x - - - - a\\qb", "unknown escape '\\q'"),
             ("f /v/x - - - - a\\", "a trailing backslash"),
@@ -360,9 +508,22 @@ mod tests {
         let (s, _) = steps(conf, false, true, false);
         assert_eq!(s, ["remove /b", "remove /e", "remove /f"]);
         assert_eq!(steps(conf, false, false, false).0, Vec::<String>::new());
-        // An item removes before it creates, and paths go in order.
+        // Everything is removed before anything is created, whatever the order of the lines, and a
+        // path is made after the path above it that has a line, as systemd does.
         let (s, _) = steps("f /b/file\nD /b\nd /a", true, true, false);
-        assert_eq!(s, ["create /a", "remove /b", "create /b", "create /b/file"]);
+        assert_eq!(s, ["remove /b", "create /b", "create /b/file", "create /a"]);
+        let (s, _) = steps("d /a\nf /b/file\nD /b\nR /a/x\nr /a/x/y", true, true, false);
+        assert_eq!(
+            s,
+            [
+                "remove /a/x/y",
+                "remove /a/x",
+                "remove /b",
+                "create /a",
+                "create /b",
+                "create /b/file"
+            ]
+        );
     }
 
     #[test]
@@ -371,7 +532,7 @@ mod tests {
         assert_eq!(steps(conf, true, true, false).0, ["create /b"]);
         assert_eq!(
             steps(conf, true, true, true).0,
-            ["create /a", "create /b", "remove /c"]
+            ["remove /c", "create /a", "create /b"]
         );
         // A boot-only line isn't a duplicate when it isn't read.
         let (s, w) = steps("d! /a 0700\nd /a 0755", true, false, false);
@@ -400,7 +561,8 @@ mod tests {
     }
 
     #[test]
-    fn mode_lines_all_apply_in_file_order() {
+    fn mode_lines_all_apply_after_what_makes_the_path() {
+        // systemd sorts the lines of one path: what makes it, then `Z`, then `z`, each in file order.
         let (steps, w) = plan(
             &items("z /a 0640\nd /a 0755\nZ /a 0500\nz /a 0644"),
             Options {
@@ -419,11 +581,71 @@ mod tests {
         assert_eq!(
             got,
             [
-                (Kind::Mode, Some(0o640)),
                 (Kind::Dir, Some(0o755)),
                 (Kind::ModeAll, Some(0o500)),
+                (Kind::Mode, Some(0o640)),
                 (Kind::Mode, Some(0o644)),
             ]
         );
+    }
+
+    #[test]
+    fn paths_are_merged_after_simplifying_and_processed_in_the_order_of_their_lines() {
+        // `/v/x/` is `/v/x`: the second line is a conflict, the first one wins.
+        let (s, w) = steps(
+            "d /v/x/ 0700\nd /v/x 0755\nd //v/./x 0711",
+            true,
+            false,
+            false,
+        );
+        assert_eq!(s, ["create /v/x"]);
+        assert_eq!(
+            w,
+            [
+                "t:2: duplicate line for path \"/v/x\", ignoring",
+                "t:3: duplicate line for path \"/v/x\", ignoring"
+            ]
+        );
+        // Not sorted, by bytes or by component: the first line of a path first, a parent before
+        // its child.
+        let (s, w) = steps("d /z\nd /a-b\nd /a/b\nd /a", true, false, false);
+        assert!(w.is_empty());
+        assert_eq!(s, ["create /z", "create /a-b", "create /a", "create /a/b"]);
+        // The line that is said again is not a conflict, and is done once.
+        let (s, w) = steps("d /a 0700\nd /a 0700\nf /a\n", true, false, false);
+        assert_eq!(s, ["create /a"]);
+        assert_eq!(w, ["t:3: duplicate line for path \"/a\", ignoring"]);
+        // The closest path above that has a line is the parent, not a farther one.
+        let (s, _) = steps("d /a/b/c\nd /a\nd /a/b/c/d\nd /a/b", true, false, false);
+        assert_eq!(
+            s,
+            [
+                "create /a",
+                "create /a/b",
+                "create /a/b/c",
+                "create /a/b/c/d"
+            ]
+        );
+        // And the root is above everything.
+        let (s, _) = steps("d /a/b\nz /", true, false, false);
+        assert_eq!(s, ["create /", "create /a/b"]);
+    }
+
+    #[test]
+    fn specifiers_are_expanded_in_the_path_and_the_argument_of_f_and_l() {
+        let i = one("f /v/f - - - - 100%%").unwrap();
+        assert_eq!(i.argument.as_deref(), Some("100%"));
+        let i = one("L /v/l - - - - /a/%%/b").unwrap();
+        assert_eq!(i.argument.as_deref(), Some("/a/%/b"));
+        let i = one("F /v/%%f - - - - x%%y").unwrap();
+        assert_eq!(
+            (i.path.as_str(), i.argument.as_deref()),
+            ("/v/%f", Some("x%y"))
+        );
+        // A line with one that is not understood is skipped with a warning, argument or path.
+        assert!(one("L /v/l - - - - /run/%t/y").is_err());
+        assert!(one("f /v/%t").is_err());
+        // Other types have no argument that is used, and a `%` there is just text.
+        assert!(one("d /v/x - - - - %t").is_ok());
     }
 }

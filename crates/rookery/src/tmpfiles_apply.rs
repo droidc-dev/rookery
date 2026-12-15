@@ -481,9 +481,10 @@ mod tests {
         // `..` in a link stops at the guest's `/`.
         assert!(t.path().join("escape").is_dir());
         assert!(!outside.path().join("escape").exists());
+        // Removing goes before creating, and a path before the one above it.
         assert_eq!(f.len(), 2, "{f:?}");
         assert!(
-            f[0].starts_with("t:3: /: ") && f[1].starts_with("t:4: /v/..: "),
+            f[0].starts_with("t:4: /v/..: ") && f[1].starts_with("t:3: /: "),
             "{f:?}"
         );
         assert!(t.path().join("v").exists());
