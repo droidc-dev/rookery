@@ -117,7 +117,15 @@ From the image's unit search path (`/etc/systemd/system`, `/run/systemd/system`,
 - Conditions and asserts: `ConditionPathExists*`, `ConditionPathIsDirectory`, `ConditionFileNotEmpty`,
   `ConditionUser`, `ConditionGroup`, `ConditionEnvironment`, `ConditionVirtualization` (answers
   `container` with `container=droidc`, as the container interface says, cited systemd.io
-  CONTAINER_INTERFACE), `ConditionKernelCommandLine` (empty), `ConditionFirstBoot`, `ConditionNeedsUpdate`.
+  CONTAINER_INTERFACE), `ConditionKernelCommandLine` (empty), `ConditionFirstBoot` and `ConditionNeedsUpdate`. Both read the
+  guest root the manager names in `Host::root` (#18), with systemd 262's behaviour measured in the
+  differential cases: first boot is the marker `/run/systemd/first-boot`, looked at on every check, or
+  `Host::first_boot`, which the manager sets at start from an `uninitialized` `/etc/machine-id`
+  (`condition::first_boot_from_machine_id`; whether systemd leaves the marker for an `uninitialized` id
+  that is not a mount, and when it removes it, is not measured);
+  a directory needs an update when `<dir>/.updated` is missing or its mtime is older, to the nanosecond,
+  than `/usr`'s (the content is ignored). An argument that is not a boolean fails `ConditionFirstBoot=`
+  negated or not; a relative or `..` path drops `ConditionNeedsUpdate=`.
 - Protocols: `sd_notify` on `$NOTIFY_SOCKET` (`READY=1`, `RELOADING=1`, `STOPPING=1`, `STATUS=`,
   `MAINPID=`, `EXTEND_TIMEOUT_USEC=`), `NotifyAccess=`, `$INVOCATION_ID`,
   `$MANAGERPID`, `$SYSTEMD_EXEC_PID`.

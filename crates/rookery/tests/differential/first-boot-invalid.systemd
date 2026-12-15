@@ -1,0 +1,10 @@
+checkpoint 1
+job a-foo.service start done
+job b-not-foo.service start done
+job c-assert.service start assert
+job d-empty.service start done
+order 1 d-empty.service start
+state a-foo.service inactive dead success 0
+state b-not-foo.service inactive dead success 0
+state c-assert.service inactive dead success 0
+state d-empty.service active exited success 0

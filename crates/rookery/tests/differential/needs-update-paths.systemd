@@ -1,0 +1,29 @@
+checkpoint 1
+job a-double.service start done
+job b-dot.service start done
+job c-slash.service start done
+job d-var-double.service start done
+job e-relative.service start done
+job f-relative-not.service start done
+job g-dotdot.service start done
+job h-dotdot-not.service start done
+job i-usr.service start done
+job j-usr-not.service start done
+job k-trigger-dropped.service start done
+order 1 d-var-double.service start
+order 2 e-relative.service start
+order 3 f-relative-not.service start
+order 4 g-dotdot.service start
+order 5 h-dotdot-not.service start
+order 6 i-usr.service start
+state a-double.service inactive dead success 0
+state b-dot.service inactive dead success 0
+state c-slash.service inactive dead success 0
+state d-var-double.service active exited success 0
+state e-relative.service active exited success 0
+state f-relative-not.service active exited success 0
+state g-dotdot.service active exited success 0
+state h-dotdot-not.service active exited success 0
+state i-usr.service active exited success 0
+state j-usr-not.service inactive dead success 0
+state k-trigger-dropped.service inactive dead success 0

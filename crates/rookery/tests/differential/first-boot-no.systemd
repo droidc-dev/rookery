@@ -1,0 +1,19 @@
+checkpoint 1
+job a-yes.service start done
+job b-no.service start done
+job c-not-yes.service start done
+job d-not-no.service start done
+job e-true.service start done
+job f-zero.service start done
+job g-trigger.service start done
+order 1 b-no.service start
+order 2 c-not-yes.service start
+order 3 f-zero.service start
+order 4 g-trigger.service start
+state a-yes.service inactive dead success 0
+state b-no.service active exited success 0
+state c-not-yes.service active exited success 0
+state d-not-no.service inactive dead success 0
+state e-true.service inactive dead success 0
+state f-zero.service active exited success 0
+state g-trigger.service active exited success 0
