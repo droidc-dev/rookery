@@ -13,6 +13,12 @@
 //! - `sleep <ms>`;
 //! - `checkpoint`: records what happened since the last one.
 //!
+//! An optional `--- host` section sets the state the conditions look at, on both sides: `first-boot
+//! yes|no` (the marker `/run/systemd/first-boot`) and `stamp <dir> <when>` (the stamp `<dir>/.updated`,
+//! `<dir>` being `/etc` or `/var`) with `<when>` one of `missing`, `older`, `older-1ns`, `equal`,
+//! `newer-1ns`, `newer`, set against `/usr`'s modification time. In the container the files are changed
+//! in place; rookery gets a root of its own in the case's directory, with a `/usr` and the same files.
+//!
 //! A checkpoint's trace is a set of lines:
 //!
 //! - `job <unit> <type> <result>`: each job of the case's units that finished (systemd's from the
@@ -87,11 +93,97 @@ enum Cmd {
     Checkpoint,
 }
 
+/// The state a case's conditions look at (`--- host`).
+#[derive(Debug, Default)]
+struct HostState {
+    first_boot: bool,
+    /// `/etc` or `/var`, and the offset of its stamp from `/usr`'s modification time in
+    /// nanoseconds; `None` for no stamp.
+    stamps: Vec<(String, Option<i64>)>,
+}
+
+impl HostState {
+    fn parse(case: &str, body: &str) -> HostState {
+        let mut out = HostState::default();
+        for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+                ["first-boot", v] => out.first_boot = *v == "yes",
+                ["stamp", dir @ ("/etc" | "/var"), when] => {
+                    let offset = match *when {
+                        "missing" => None,
+                        "older" => Some(-100_000_000_000),
+                        "older-1ns" => Some(-1),
+                        "equal" => Some(0),
+                        "newer-1ns" => Some(1),
+                        "newer" => Some(100_000_000_000),
+                        _ => panic!("{case}: bad stamp: {line}"),
+                    };
+                    out.stamps.push(((*dir).to_string(), offset));
+                }
+                _ => panic!("{case}: bad host line: {line}"),
+            }
+        }
+        out
+    }
+
+    /// The shell lines that put the state in the container, after `U` is `/usr`'s modification time.
+    fn shell(&self) -> String {
+        let mut s = String::from(
+            "usr=$(stat -c %.9Y /usr)\nusr_ns=$(( ${usr%.*} * 1000000000 + 10#${usr#*.} ))\n",
+        );
+        for (dir, offset) in &self.stamps {
+            let file = quote(&format!("{dir}/.updated"));
+            match offset {
+                None => s.push_str(&format!("rm -f {file}\n")),
+                Some(o) => s.push_str(&format!(
+                    "at=$(( usr_ns + ({o}) )); : > {file}; touch -d \"@$(( at / 1000000000 )).$(printf %09d $(( at % 1000000000 )))\" {file}\n"
+                )),
+            }
+        }
+        s.push_str(if self.first_boot {
+            "mkdir -p /run/systemd; : > /run/systemd/first-boot\n"
+        } else {
+            "rm -f /run/systemd/first-boot\n"
+        });
+        s
+    }
+
+    /// Makes the same state in a guest root of its own, and returns it.
+    fn root(&self, dir: &Path) -> PathBuf {
+        use std::time::{Duration, SystemTime};
+        let root = dir.join("root");
+        let usr = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::create_dir_all(root.join("usr")).unwrap();
+        for (d, offset) in &self.stamps {
+            let Some(offset) = offset else { continue };
+            let file = root.join(d.trim_start_matches('/')).join(".updated");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let at = if *offset < 0 {
+                usr - Duration::from_nanos(offset.unsigned_abs())
+            } else {
+                usr + Duration::from_nanos(offset.unsigned_abs())
+            };
+            let f = std::fs::File::create(&file).unwrap();
+            f.set_modified(at).unwrap();
+        }
+        std::fs::File::open(root.join("usr"))
+            .unwrap()
+            .set_modified(usr)
+            .unwrap();
+        if self.first_boot {
+            std::fs::create_dir_all(root.join("run/systemd")).unwrap();
+            std::fs::write(root.join("run/systemd/first-boot"), "").unwrap();
+        }
+        root
+    }
+}
+
 #[derive(Debug)]
 struct Case {
     name: String,
     /// Unit name and file, in the case's order.
     units: Vec<(String, String)>,
+    host: HostState,
     script: Vec<Cmd>,
 }
 
@@ -113,9 +205,12 @@ impl Case {
         }
         let mut units = Vec::new();
         let mut script = None;
+        let mut host = HostState::default();
         for (header, body) in sections {
             if header == "script" {
                 script = Some(parse_script(name, &body));
+            } else if header == "host" {
+                host = HostState::parse(name, &body);
             } else {
                 UnitName::parse(&header)
                     .unwrap_or_else(|e| panic!("{name}: bad unit name {header}: {e:?}"));
@@ -125,6 +220,7 @@ impl Case {
         Case {
             name: name.to_string(),
             units,
+            host,
             script: script.unwrap_or_else(|| panic!("{name}: no script section")),
         }
     }
@@ -365,7 +461,10 @@ fn run_rookery(case: &Case) -> Trace {
         home: None,
         shell: None,
         notify_socket: Some(dir.join("notify")),
-        host: Host::default(),
+        host: Host {
+            root: Some(case.host.root(&dir)),
+            ..Host::default()
+        },
         facts: SpecContext::for_unit(first.clone(), Scope::System),
     };
     let runner = Runner::new(
@@ -488,6 +587,7 @@ mkdir -p /run/rk
             quote(name)
         ));
     }
+    s.push_str(&case.host.shell());
     s.push_str(&format!(
         r#"systemctl daemon-reload
 cursor=

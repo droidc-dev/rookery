@@ -1,0 +1,78 @@
+# ConditionFirstBoot= with the marker /run/systemd/first-boot absent.
+# systemd reads the marker each time, not once at boot.
+--- a-yes.service
+[Unit]
+DefaultDependencies=no
+ConditionFirstBoot=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- b-no.service
+[Unit]
+DefaultDependencies=no
+ConditionFirstBoot=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- c-not-yes.service
+[Unit]
+DefaultDependencies=no
+ConditionFirstBoot=!yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- d-not-no.service
+[Unit]
+DefaultDependencies=no
+ConditionFirstBoot=!no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- e-true.service
+[Unit]
+DefaultDependencies=no
+ConditionFirstBoot=true
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- f-zero.service
+[Unit]
+DefaultDependencies=no
+ConditionFirstBoot=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- g-trigger.service
+[Unit]
+DefaultDependencies=no
+ConditionFirstBoot=|yes
+ConditionFirstBoot=|no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- host
+first-boot no
+--- script
+start a-yes.service
+start b-no.service
+start c-not-yes.service
+start d-not-no.service
+start e-true.service
+start f-zero.service
+start g-trigger.service
+settle
+checkpoint
