@@ -21,6 +21,15 @@ rookery was moved out of [droidc](https://github.com/droidc-dev/droidc), the eng
 bootc images on Android, into this repository (tracking issue #30). The crate now lives here in
 `crates/rookery`, with its history from droidc (#25).
 
+rookery is not wired into droidc as the guest's system manager yet: that needs the manager process
+and `systemd1` on the system bus (steps 3 and 4 of the plan in [`docs/design.md`](docs/design.md);
+droidc's product tracker is [droidc#129](https://github.com/droidc-dev/droidc/issues/129)). Until
+then droidc calls only a few pieces of it (the `tmpfiles.d` merge and the unit loader), and the system units still start one by one from droidc's `supervise`.
+
+The engine design, with the decisions made so far, is in [`docs/design.md`](docs/design.md). How
+droidc launches rookery is in droidc's
+[`docs/design/systemd-standin.md`](https://github.com/droidc-dev/droidc/blob/main/docs/design/systemd-standin.md).
+
 droidc consumes it as a git dependency pinned by `rev` (Migration 5, #28). Renovate proposes bumps
 of that pin in droidc. To check a rookery change against droidc before it lands, run the `droidc`
 workflow (see [CONTRIBUTING.md](CONTRIBUTING.md#working-with-droidc)).

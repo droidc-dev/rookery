@@ -1503,19 +1503,17 @@ impl Executor {
         self.settled(now)
     }
 
-    /// The waiting jobs that would bring up units that need `failed`, and are ordered after it.
+    /// The jobs that would bring up units that need `failed` (`Requires=`, `BindsTo=`,
+    /// `Requisite=`) end `dependency`, whether or not they are ordered after it
+    /// (`job_fail_dependencies()`). A job still waiting never runs; one that is already running
+    /// (nothing ordered it after `failed`) ends the same way, but the unit carries on without the
+    /// job, as it does after a timeout: it may well come up (`tests/differential/requires-failed.case`).
     fn fail_dependents(&mut self, failed: &UnitName, now: Instant) {
-        let dependents: Vec<UnitName> = self
-            .ordering
-            .get(failed)
-            .into_iter()
-            .flatten()
-            .filter(|(_, failed_is_before)| *failed_is_before)
-            .map(|(then, _)| then.clone())
-            .filter(|then| {
-                self.jobs
-                    .get(then)
-                    .is_some_and(|j| j.state == JobState::Waiting && j.brings_up())
+        let dependents: Vec<(UnitName, u32)> = self
+            .jobs
+            .iter()
+            .filter(|(then, job)| {
+                job.brings_up()
                     && [
                         DependencyKind::Requires,
                         DependencyKind::BindsTo,
@@ -1524,17 +1522,20 @@ impl Executor {
                     .into_iter()
                     .any(|kind| self.graph.has(then, kind, failed))
             })
+            .map(|(then, job)| (then.clone(), job.id))
             .collect();
-        for unit in dependents {
+        for (unit, id) in dependents {
             // An earlier one may have ended it already.
-            if self
-                .jobs
-                .get(&unit)
-                .is_some_and(|j| j.state == JobState::Waiting)
-            {
-                self.log(format!("{unit}: dependency failed: {failed}"));
-                self.finish(&unit, JobResult::Dependency, now);
+            let Some(job) = self.jobs.get(&unit).filter(|j| j.id == id) else {
+                continue;
+            };
+            if job.state == JobState::Running {
+                if let Some(Kind::Service(s)) = self.units.get_mut(&unit) {
+                    s.abandon_job();
+                }
             }
+            self.log(format!("{unit}: dependency failed: {failed}"));
+            self.finish(&unit, JobResult::Dependency, now);
         }
     }
 
@@ -2254,10 +2255,72 @@ mod tests {
                 "chain.service start dependency",
                 "wants.service new invocation",
                 "wants.service spawn Main /bin/wants",
+                // Not ordered after it, and already running: the job ends too (#39).
+                "log unordered.service: dependency failed: bad.service",
+                "unordered.service start dependency",
             ]
         );
         assert_eq!(t.state("bad.service"), "failed");
         assert_eq!(t.state("after.service"), "inactive");
+    }
+
+    #[test]
+    fn a_running_start_job_ends_dependency_when_a_requirement_fails_and_the_unit_carries_on() {
+        let mut t = units(&[
+            ("a.target", "Wants=bad.service needs.service\n"),
+            ("bad.service", "[Service]\nType=oneshot\nExecStart=/bin/bad\n"),
+            (
+                "needs.service",
+                "Requires=bad.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/needs\n",
+            ),
+        ]);
+        t.request("a.target", JobType::Start);
+        t.spawned("bad.service", Role::Main, 10);
+        t.spawned("needs.service", Role::Main, 11);
+        assert_eq!(t.state("needs.service"), "activating");
+        let effects = t.exit("bad.service", 10, 1);
+        assert!(
+            effects.ends_with(&[
+                "log needs.service: dependency failed: bad.service".to_string(),
+                "needs.service start dependency".to_string(),
+            ]),
+            "{effects:?}"
+        );
+        // The unit's start goes on without the job, and the unit comes up.
+        assert_eq!(t.state("needs.service"), "activating");
+        let effects = t.exit("needs.service", 11, 0);
+        assert!(!effects.iter().any(|e| e.contains("needs.service start")));
+        assert_eq!(t.state("needs.service"), "active");
+        assert_eq!(t.state("bad.service"), "failed");
+    }
+
+    #[test]
+    fn a_waiting_start_job_not_ordered_after_a_failed_requirement_ends_dependency() {
+        let mut t = units(&[
+            (
+                "a.target",
+                "Wants=bad.service slow.service needs.service\n",
+            ),
+            ("bad.service", "[Service]\nType=oneshot\nExecStart=/bin/bad\n"),
+            ("slow.service", "[Service]\nType=oneshot\nExecStart=/bin/slow\n"),
+            (
+                "needs.service",
+                "Requires=bad.service\nAfter=slow.service\n[Service]\nType=oneshot\nExecStart=/bin/needs\n",
+            ),
+        ]);
+        let effects = t.request("a.target", JobType::Start);
+        assert!(!effects.iter().any(|e| e.contains("needs.service")));
+        t.spawned("bad.service", Role::Main, 10);
+        let effects = t.exit("bad.service", 10, 1);
+        // It waited behind slow.service, not behind bad.service, and now never starts.
+        assert!(
+            effects.ends_with(&[
+                "log needs.service: dependency failed: bad.service".to_string(),
+                "needs.service start dependency".to_string(),
+            ]),
+            "{effects:?}"
+        );
+        assert_eq!(t.state("needs.service"), "inactive");
     }
 
     #[test]
