@@ -1,0 +1,119 @@
+# The directory is simplified (`//`, `.`, a trailing `/`); a relative path or `..` drops the condition;
+# a directory other than /etc and /var has a stamp of its own, missing here.
+--- a-double.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=//etc
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- b-dot.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=/etc/.
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- c-slash.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=/etc/
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- d-var-double.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=/var//
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- e-relative.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=etc
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- f-relative-not.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=!etc
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- g-dotdot.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=/etc/../var
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- h-dotdot-not.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=!/etc/../var
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- i-usr.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=/usr
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- j-usr-not.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=!/usr
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- k-trigger-dropped.service
+[Unit]
+DefaultDependencies=no
+ConditionNeedsUpdate=|etc
+ConditionNeedsUpdate=|/etc
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo "%n start" >> @LOG@'
+--- host
+stamp /etc equal
+stamp /var older
+--- script
+start a-double.service
+start b-dot.service
+start c-slash.service
+start d-var-double.service
+start e-relative.service
+start f-relative-not.service
+start g-dotdot.service
+start h-dotdot-not.service
+start i-usr.service
+start j-usr-not.service
+start k-trigger-dropped.service
+settle
+checkpoint

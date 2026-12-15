@@ -39,7 +39,7 @@ would do from the image's units:
 | Hand-written system bus config; only `org.freedesktop.Flatpak.SystemHelper` is activatable, with `User=` and `SystemdService=` stripped from a copy of its `.service` file | `supervise.rs` `system_bus_config`, `SYSTEM_ACTIVATABLE` | The image's `dbus.service` (system) runs as a unit; `SystemdService=` activation goes to the stand-in's `systemd1`, as on any host |
 | No system units run at all; system services are started one by one (`droidc login1`, `droidc polkit`) | `supervise.rs` `start_system_services`, `start_standin` | System units run from `/usr/lib/systemd/system`; droidc's stand-ins become ordinary units the shim image ships |
 | No `systemd-tmpfiles-setup`: the keeper runs the image's `systemd-tmpfiles --create --boot --prefix=/var` at start, without root on the image's `tmpfiles.d` with owners set to `-` (#48); no `systemd-sysusers` | `boot.rs` `apply_tmpfiles`, `rookery::tmpfiles`; in-process `--create`, `--remove` and `--boot` for `d D f F L r R z Z` in `rookery::tmpfiles_plan` and `tmpfiles_apply` (#18, merge rules pinned against `systemd-tmpfiles --root=` in `tests/tmpfiles.rs`), which runs without the image's binary but not for other types, globs, specifiers, `--clean` or ages | `systemd-tmpfiles-setup.service` and `systemd-sysusers.service` run from their own units, using the image's own binaries |
-| No first boot: Flatpak never adds the image's `remotes.d` (Flathub) to the system installation (#11) | `boot.rs` `start_flatpak_remotes` runs `flatpak remotes --system` once the system helper can be reached, and Flatpak applies them itself | First-boot units such as `flatpak-preinstall.service` run as units |
+| No first boot: the conditions `ConditionFirstBoot=` and `ConditionNeedsUpdate=` are answered by the engine (#18), but nothing sets the marker or runs the units yet. Flatpak never adds the image's `remotes.d` (Flathub) to the system installation (#11) | `boot.rs` `start_flatpak_remotes` runs `flatpak remotes --system` once the system helper can be reached, and Flatpak applies them itself | First-boot units such as `flatpak-preinstall.service` run as units |
 | No `hostname1`, `timedate1`, `locale1` (#51) | not done | The image's `systemd-hostnamed` and friends are bus-activated units; whether they run as the app uid is to be tried (inferred) |
 | Journal sockets bound by droidc, everything dropped; `journalctl` empty (#50) | `journal.rs` | The image's own `systemd-journald` runs as a unit, so `journalctl` reads real journal files. droidc's socket stand-in stays only as the fallback when journald won't start, so logs are never dropped silently |
 | `XDG_SESSION_ID=1`, `XDG_SEAT=seat0` set by hand before the buses start | `supervise.rs` `start_user_services` | login1 creates the session and the user manager gets it from `user@.service`, as pam_systemd does |
@@ -177,7 +177,15 @@ From the image's unit search path (`/etc/systemd/system`, `/run/systemd/system`,
 - Conditions and asserts: `ConditionPathExists*`, `ConditionPathIsDirectory`, `ConditionFileNotEmpty`,
   `ConditionUser`, `ConditionGroup`, `ConditionEnvironment`, `ConditionVirtualization` (answers
   `container` with `container=droidc`, as the container interface says, cited systemd.io
-  CONTAINER_INTERFACE), `ConditionKernelCommandLine` (empty), `ConditionFirstBoot`, `ConditionNeedsUpdate`.
+  CONTAINER_INTERFACE), `ConditionKernelCommandLine` (empty), `ConditionFirstBoot` and `ConditionNeedsUpdate`. Both read the
+  guest root the manager names in `Host::root` (#18), with systemd 262's behaviour measured in the
+  differential cases: first boot is the marker `/run/systemd/first-boot`, looked at on every check, or
+  `Host::first_boot`, which the manager sets at start from an `uninitialized` `/etc/machine-id`
+  (`condition::first_boot_from_machine_id`; whether systemd leaves the marker for an `uninitialized` id
+  that is not a mount, and when it removes it, is not measured);
+  a directory needs an update when `<dir>/.updated` is missing or its mtime is older, to the nanosecond,
+  than `/usr`'s (the content is ignored). An argument that is not a boolean fails `ConditionFirstBoot=`
+  negated or not; a relative or `..` path drops `ConditionNeedsUpdate=`.
 - Protocols: `sd_notify` on `$NOTIFY_SOCKET` (`READY=1`, `RELOADING=1`, `STOPPING=1`, `STATUS=`,
   `MAINPID=`, `EXTEND_TIMEOUT_USEC=`), `NotifyAccess=`, `$INVOCATION_ID`,
   `$MANAGERPID`, `$SYSTEMD_EXEC_PID`.

@@ -155,6 +155,8 @@ pub enum JobResult {
     Timeout,
     /// It didn't apply to the unit's state when it ran: a reload of a unit that wasn't up.
     Skipped,
+    /// An `Assert*=` of the unit wasn't met.
+    Assert,
 }
 
 impl JobResult {
@@ -167,6 +169,7 @@ impl JobResult {
             JobResult::Dependency => "dependency",
             JobResult::Timeout => "timeout",
             JobResult::Skipped => "skipped",
+            JobResult::Assert => "assert",
         }
     }
 }
@@ -918,7 +921,7 @@ impl Executor {
         let (c, result, what) = match self.check_conditions(unit) {
             Outcome::Pass => return None,
             Outcome::ConditionFailed(c) => (c, JobResult::Done, "skipped"),
-            Outcome::AssertFailed(c) => (c, JobResult::Failed, "failed"),
+            Outcome::AssertFailed(c) => (c, JobResult::Assert, "failed"),
         };
         self.log(format!(
             "{unit}: {what}, {}={}{} not met",
@@ -1448,7 +1451,7 @@ impl Executor {
         if job.brings_up()
             && matches!(
                 result,
-                JobResult::Failed | JobResult::Dependency | JobResult::Timeout
+                JobResult::Failed | JobResult::Dependency | JobResult::Timeout | JobResult::Assert
             )
         {
             self.fail_dependents(unit, now);
@@ -2282,7 +2285,7 @@ mod tests {
             t.request("a.service", JobType::Start),
             [
                 "log a.service: failed, AssertPathExists=!/ not met",
-                "a.service start failed"
+                "a.service start assert"
             ]
         );
         assert_eq!(t.request("c.target", JobType::Start).len(), 2);
@@ -3028,7 +3031,7 @@ mod tests {
         // An assert fails the restart, once the stop is done.
         t.request("a.service", JobType::Restart);
         let effects = t.exit("a.service", 20, 0);
-        assert_eq!(effects.last().unwrap(), "a.service restart failed");
+        assert_eq!(effects.last().unwrap(), "a.service restart assert");
         assert_eq!(t.state("a.service"), "inactive");
         // A target is stopped and not started again.
         let effects = t.request("t.target", JobType::Restart);

@@ -10,7 +10,7 @@
 //! that has nothing to do with it.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::loader::LoadedUnit;
 use crate::options::Notice;
@@ -25,9 +25,86 @@ pub struct Host {
     pub gids: Vec<u32>,
     pub environment: Vec<(String, String)>,
     pub kernel_command_line: Option<String>,
+    /// The manager booted into a first boot (see [`first_boot_from_machine_id`]). The marker
+    /// `/run/systemd/first-boot` under [`Host::root`] also makes it one, checked each time as systemd does.
     pub first_boot: bool,
-    pub needs_update: bool,
+    /// The guest's root, where `ConditionFirstBoot=` looks for its marker and `ConditionNeedsUpdate=`
+    /// for `/usr` and the stamps. `None` answers "not a first boot, no update needed", so a host that
+    /// doesn't know its guest's root skips those units.
+    pub root: Option<PathBuf>,
     pub architecture: Option<String>,
+}
+
+/// Where systemd leaves the mark of a first boot while the system is still coming up.
+pub const FIRST_BOOT_MARKER: &str = "/run/systemd/first-boot";
+
+/// The stamp a package manager touches in `/etc` or `/var` once it has updated them for the `/usr` it
+/// finds (`systemd.unit(5)`, `ConditionNeedsUpdate=`).
+pub const UPDATE_STAMP: &str = ".updated";
+
+/// Whether the guest at `root` is booting for the first time: its `/etc/machine-id` says
+/// `uninitialized`, as the image of an ostree or bootc system ships it (`machine-id(5)`). Measured
+/// against systemd 262: a missing, empty or valid id makes no first boot (an empty one is filled in
+/// quietly), so those answer `false` here too.
+pub fn first_boot_from_machine_id(root: &Path) -> bool {
+    fs::read_to_string(guest_path(root, "/etc/machine-id"))
+        .is_ok_and(|id| id.trim() == "uninitialized")
+}
+
+/// Whether the `dir` (`/etc` or `/var`, in practice) of the guest at `root` needs an update: its
+/// `.updated` stamp is missing or older (by its modification time, to the nanosecond; the content
+/// isn't read) than the guest's `/usr`. A `/usr` that can't be read needs nothing.
+pub fn needs_update(root: &Path, dir: &str) -> bool {
+    let Ok(usr) = fs::metadata(guest_path(root, "/usr")).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let stamp = guest_path(root, &format!("{dir}/{UPDATE_STAMP}"));
+    match fs::metadata(stamp).and_then(|m| m.modified()) {
+        Ok(stamp) => usr > stamp,
+        Err(_) => true,
+    }
+}
+
+fn guest_path(root: &Path, guest: &str) -> PathBuf {
+    root.join(guest.trim_start_matches('/'))
+}
+
+/// `dir` as `ConditionNeedsUpdate=` reads it: slashes and `.` simplified away. `None` for a path that
+/// is relative or climbs with `..`: systemd drops such a condition (it passes, negated or not).
+fn simplified_dir(dir: &str) -> Option<String> {
+    if !dir.starts_with('/') {
+        return None;
+    }
+    let mut out = String::new();
+    for part in dir.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        if part == ".." {
+            return None;
+        }
+        out.push('/');
+        out.push_str(part);
+    }
+    Some(out)
+}
+
+/// What a check's value says before the host is asked.
+enum Value {
+    Ask,
+    /// The condition doesn't count at all, as if the line weren't there.
+    Dropped,
+    /// It can't be true, and negating it doesn't help.
+    Fails,
+}
+
+fn classify(c: &Check) -> Value {
+    match c
+        .key
+        .trim_start_matches("Condition")
+        .trim_start_matches("Assert")
+    {
+        "FirstBoot" if crate::syntax::parse_bool(&c.value).is_none() => Value::Fails,
+        "NeedsUpdate" if simplified_dir(&c.value).is_none() => Value::Dropped,
+        _ => Value::Ask,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,7 +172,11 @@ pub fn evaluate(unit: &LoadedUnit, host: &Host, notices: &mut Vec<Notice>) -> Ou
         let mut any_trigger = None;
         let mut first_failed_trigger = None;
         for c in &group {
-            let ok = test(c, host, unit, notices) != c.negate;
+            let ok = match classify(c) {
+                Value::Dropped => continue,
+                Value::Fails => false,
+                Value::Ask => test(c, host, unit, notices) != c.negate,
+            };
             if c.trigger {
                 if ok {
                     any_trigger = Some(true);
@@ -163,8 +244,17 @@ fn test(c: &Check, host: &Host, unit: &LoadedUnit, notices: &mut Vec<Notice>) ->
                 }
             })
         }
-        "FirstBoot" => crate::syntax::parse_bool(v).is_some_and(|b| b == host.first_boot),
-        "NeedsUpdate" => host.needs_update,
+        "FirstBoot" => {
+            let marker = host
+                .root
+                .as_ref()
+                .is_some_and(|r| fs::metadata(guest_path(r, FIRST_BOOT_MARKER)).is_ok());
+            crate::syntax::parse_bool(v).is_some_and(|b| b == (host.first_boot || marker))
+        }
+        "NeedsUpdate" => match (&host.root, simplified_dir(v)) {
+            (Some(root), Some(dir)) => needs_update(root, &dir),
+            _ => false,
+        },
         "Architecture" => host.architecture.as_deref() == Some(v),
         "Virtualization" => virtualization(v),
         // No LSMs, capabilities or cgroup controllers are visible to the guest under droidc.
@@ -493,7 +583,6 @@ mod tests {
             gids: vec![10],
             environment: vec![("container".into(), "droidc".into())],
             kernel_command_line: Some("quiet root=/dev/x rw".into()),
-            needs_update: true,
             architecture: Some("arm64".into()),
             ..Default::default()
         };
@@ -510,7 +599,6 @@ mod tests {
             ("ConditionKernelCommandLine", "splash", false),
             ("ConditionKernelCommandLine", "root=/dev/x", true),
             ("ConditionKernelCommandLine", "root=/dev/y", false),
-            ("ConditionNeedsUpdate", "/etc", true),
             ("ConditionArchitecture", "arm64", true),
             ("ConditionArchitecture", "x86-64", false),
         ];
@@ -526,6 +614,211 @@ mod tests {
             };
             assert_eq!(holds(&t, "ConditionUser", "@system", &h), want, "uid {uid}");
         }
+    }
+
+    use std::time::{Duration, SystemTime};
+
+    fn set_mtime(path: &Path, t: SystemTime) {
+        fs::File::open(path).unwrap().set_modified(t).unwrap();
+    }
+
+    /// A guest root whose `/usr` was modified at `usr`.
+    fn guest(t: &TempDir, usr: SystemTime) {
+        fs::create_dir_all(t.path().join("usr")).unwrap();
+        set_mtime(&t.path().join("usr"), usr);
+    }
+
+    fn stamp(t: &TempDir, dir: &str, mtime: SystemTime) {
+        let p = t.write(&format!("{dir}/.updated"), "");
+        set_mtime(&p, mtime);
+    }
+
+    fn usr_time() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 500)
+    }
+
+    #[test]
+    fn machine_id_says_first_boot() {
+        for (id, want) in [
+            (Some("uninitialized\n"), true),
+            (Some("uninitialized"), true),
+            (Some(""), false),
+            (Some("0b6656984c524800819ed3e18878ccd7\n"), false),
+            (Some("hello\n"), false),
+            (None, false),
+        ] {
+            let t = TempDir::new();
+            if let Some(id) = id {
+                t.write("etc/machine-id", id);
+            }
+            assert_eq!(first_boot_from_machine_id(t.path()), want, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn stamps_older_than_usr_need_an_update() {
+        let usr = usr_time();
+        let t = TempDir::new();
+        guest(&t, usr);
+        // No stamp yet.
+        assert!(needs_update(t.path(), "/etc"));
+        for (stamp_at, want) in [
+            (usr - Duration::from_secs(100), true),
+            (usr - Duration::from_nanos(1), true),
+            (usr, false),
+            (usr + Duration::from_nanos(1), false),
+            (usr + Duration::from_secs(100), false),
+        ] {
+            stamp(&t, "etc", stamp_at);
+            assert_eq!(needs_update(t.path(), "/etc"), want, "{stamp_at:?}");
+        }
+        // Each directory has its own stamp, and the content of a stamp counts for nothing.
+        stamp(&t, "var", usr - Duration::from_secs(1));
+        fs::write(
+            t.path().join("var/.updated"),
+            "TIMESTAMP_NSEC=99999999999999999999\n",
+        )
+        .unwrap();
+        set_mtime(&t.path().join("var/.updated"), usr - Duration::from_secs(1));
+        assert!(needs_update(t.path(), "/var"));
+        assert!(!needs_update(t.path(), "/etc"));
+        // A stamp is followed through a link.
+        t.link("srv/.updated", t.path().join("etc/.updated"));
+        assert!(!needs_update(t.path(), "/srv"));
+    }
+
+    #[test]
+    fn no_usr_needs_nothing() {
+        let t = TempDir::new();
+        assert!(!needs_update(t.path(), "/etc"));
+        stamp(&t, "etc", SystemTime::UNIX_EPOCH);
+        assert!(!needs_update(t.path(), "/etc"));
+    }
+
+    #[test]
+    fn first_boot_condition() {
+        let t = TempDir::new();
+        let none = Host::default();
+        let flagged = Host {
+            first_boot: true,
+            ..Default::default()
+        };
+        let rooted = Host {
+            root: Some(t.path().to_path_buf()),
+            ..Default::default()
+        };
+        for (value, host, want) in [
+            ("yes", &none, false),
+            ("no", &none, true),
+            ("yes", &flagged, true),
+            ("no", &flagged, false),
+            ("true", &flagged, true),
+            ("0", &flagged, false),
+            ("yes", &rooted, false),
+            ("no", &rooted, true),
+        ] {
+            assert_eq!(
+                holds(&t, "ConditionFirstBoot", value, host),
+                want,
+                "{value}"
+            );
+        }
+        // The marker is looked at each time, and a link to it counts.
+        t.write("run/systemd/first-boot", "");
+        assert!(holds(&t, "ConditionFirstBoot", "yes", &rooted));
+        assert!(!holds(&t, "ConditionFirstBoot", "no", &rooted));
+        assert!(!holds(&t, "ConditionFirstBoot", "yes", &none));
+    }
+
+    #[test]
+    fn first_boot_needs_a_boolean() {
+        let t = TempDir::new();
+        // Neither the value nor its negation holds.
+        for key in ["ConditionFirstBoot", "AssertFirstBoot"] {
+            for value in ["foo", "!foo", "|foo", "|!foo"] {
+                let u = unit_with(&t, &format!("{key}={value}"));
+                let out = evaluate(&u, &Host::default(), &mut vec![]);
+                let failed = if key.starts_with("Assert") {
+                    matches!(out, Outcome::AssertFailed(_))
+                } else {
+                    matches!(out, Outcome::ConditionFailed(_))
+                };
+                assert!(failed, "{key}={value}: {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn needs_update_condition() {
+        let usr = usr_time();
+        let t = TempDir::new();
+        guest(&t, usr);
+        let host = Host {
+            root: Some(t.path().to_path_buf()),
+            ..Default::default()
+        };
+        // No stamp: both need an update, and so does any other directory.
+        for (value, want) in [
+            ("/etc", true),
+            ("/var", true),
+            ("!/etc", false),
+            ("/usr", true),
+        ] {
+            assert_eq!(
+                holds(&t, "ConditionNeedsUpdate", value, &host),
+                want,
+                "{value}"
+            );
+        }
+        stamp(&t, "etc", usr);
+        stamp(&t, "var", usr - Duration::from_secs(1));
+        for (value, want) in [
+            ("/etc", false),
+            ("!/etc", true),
+            ("/var", true),
+            // Written another way, the same directory.
+            ("//etc", false),
+            ("/etc/", false),
+            ("/etc/.", false),
+            ("/./var", true),
+            ("/var//", true),
+            ("!/var//", false),
+        ] {
+            assert_eq!(
+                holds(&t, "ConditionNeedsUpdate", value, &host),
+                want,
+                "{value}"
+            );
+        }
+        // Without a root there is nothing to compare.
+        assert!(!holds(&t, "ConditionNeedsUpdate", "/var", &Host::default()));
+    }
+
+    #[test]
+    fn needs_update_ignores_what_it_cant_read() {
+        let t = TempDir::new();
+        // Relative paths and `..` drop the condition: it passes either way, and so does a unit
+        // whose only triggering conditions are dropped.
+        for value in [
+            "etc",
+            "!etc",
+            "/etc/../var",
+            "!/etc/../var",
+            "|etc",
+            "|!/etc/..",
+        ] {
+            let u = unit_with(&t, &format!("ConditionNeedsUpdate={value}"));
+            assert_eq!(
+                evaluate(&u, &Host::default(), &mut vec![]),
+                Outcome::Pass,
+                "{value}"
+            );
+        }
+        let u = unit_with(&t, "ConditionNeedsUpdate=|etc\nConditionNeedsUpdate=|/etc");
+        assert!(matches!(
+            evaluate(&u, &Host::default(), &mut vec![]),
+            Outcome::ConditionFailed(c) if c.value == "/etc"
+        ));
     }
 
     #[test]

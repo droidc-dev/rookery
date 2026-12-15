@@ -1,0 +1,13 @@
+checkpoint 1
+job a-etc.service start done
+job b-var.service start done
+job c-not-etc.service start done
+job d-not-var.service start done
+job e-assert.service start assert
+order 1 b-var.service start
+order 2 c-not-etc.service start
+state a-etc.service inactive dead success 0
+state b-var.service active exited success 0
+state c-not-etc.service active exited success 0
+state d-not-var.service inactive dead success 0
+state e-assert.service inactive dead success 0
