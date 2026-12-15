@@ -502,7 +502,37 @@ const SIGNALS: &[(&str, i32)] = &[
     ("PWR", 30),
     ("SYS", 31),
 ];
-const SIGRTMIN: i32 = 34;
+/// The highest signal number the kernel has (`_NSIG - 1`).
+pub const KERNEL_SIGMAX: i32 = 64;
+/// The first number of the kernel's real-time range (the C library keeps some of it, see
+/// [`rt_range`]).
+pub const KERNEL_SIGRTMIN: i32 = 32;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+extern "C" {
+    fn __libc_current_sigrtmin() -> std::ffi::c_int;
+    fn __libc_current_sigrtmax() -> std::ffi::c_int;
+}
+
+/// The real-time signals as this C library numbers them: `SIGRTMIN` and `SIGRTMAX`, as
+/// `libc::SIGRTMIN()` and `SIGRTMAX()` read them. The kernel's range is 32 to 64, but the C
+/// library keeps the first few for itself (glibc 2, so 34; musl 3, so 35; bionic its own), so
+/// `RTMIN+n` is a different number on each, the way it is for `systemd`.
+#[must_use]
+pub fn rt_range() -> (i32, i32) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: both are plain functions of glibc, musl and bionic that take no arguments,
+        // touch no state of ours and return a number.
+        let (min, max) = unsafe { (__libc_current_sigrtmin(), __libc_current_sigrtmax()) };
+        if (KERNEL_SIGRTMIN..=KERNEL_SIGMAX).contains(&min) && (min..=KERNEL_SIGMAX).contains(&max)
+        {
+            return (min, max);
+        }
+    }
+    // glibc's numbers, for a target without the functions or an answer outside the kernel's range.
+    (34, KERNEL_SIGMAX)
+}
 
 /// A signal's name without `SIG` (`TERM`, `RTMIN+3`), as `$EXIT_STATUS` gives it; the number
 /// itself for one without a name.
@@ -511,37 +541,50 @@ pub fn signal_name(signal: i32) -> String {
     if let Some((name, _)) = SIGNALS.iter().find(|(_, n)| *n == signal) {
         return (*name).to_string();
     }
-    if (SIGRTMIN..=SIGRTMAX).contains(&signal) {
-        return format!("RTMIN+{}", signal - SIGRTMIN);
+    let (min, max) = rt_range();
+    if (min..=max).contains(&signal) {
+        return format!("RTMIN+{}", signal - min);
     }
     signal.to_string()
 }
-const SIGRTMAX: i32 = 64;
 
-/// A signal by name (`SIGTERM`, `TERM`, `RTMIN+3`) or number.
+/// A signal by name (`SIGTERM`, `TERM`), number or real-time form, the way `systemd`'s
+/// `signal_from_string` reads it: `RTMIN`, `RTMIN+n` and `RTMAX`, `RTMAX-n` (with or without
+/// `SIG`) for `n` up to `SIGRTMAX - SIGRTMIN`, both counted in this C library's numbers
+/// ([`rt_range`]). Names are case sensitive, and a sign without digits or an `n` out of range
+/// is no signal.
 #[must_use]
 pub fn parse_signal(value: &str) -> Option<i32> {
+    let (min, max) = rt_range();
+    parse_signal_in(value, min, max)
+}
+
+fn parse_signal_in(value: &str, min: i32, max: i32) -> Option<i32> {
     if let Ok(n) = value.parse::<i32>() {
-        return (1..=SIGRTMAX).contains(&n).then_some(n);
+        return (1..=KERNEL_SIGMAX).contains(&n).then_some(n);
     }
     let name = value.strip_prefix("SIG").unwrap_or(value);
     if let Some(&(_, n)) = SIGNALS.iter().find(|(s, _)| *s == name) {
         return Some(n);
     }
-    let rt = |base: i32, offset: &str, sign: i32| {
-        let off: i32 = if offset.is_empty() {
-            0
-        } else {
-            offset.parse().ok()?
-        };
-        let n = base + sign * off;
-        (SIGRTMIN..=SIGRTMAX).contains(&n).then_some(n)
+    // `RTMIN+n` and `RTMAX-n`: `n` is digits only (no second sign, no spaces), at most the width
+    // of the range.
+    let offset = |digits: &str| -> Option<i32> {
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok().filter(|n| *n <= max - min)
     };
-    if let Some(rest) = name.strip_prefix("RTMIN") {
-        return rt(SIGRTMIN, rest.strip_prefix('+').unwrap_or(rest), 1);
+    match name {
+        "RTMIN" => return Some(min),
+        "RTMAX" => return Some(max),
+        _ => {}
     }
-    if let Some(rest) = name.strip_prefix("RTMAX") {
-        return rt(SIGRTMAX, rest.strip_prefix('-').unwrap_or(rest), -1);
+    if let Some(digits) = name.strip_prefix("RTMIN+") {
+        return offset(digits).map(|n| min + n);
+    }
+    if let Some(digits) = name.strip_prefix("RTMAX-") {
+        return offset(digits).map(|n| max - n);
     }
     None
 }
@@ -1484,7 +1527,7 @@ mod tests {
         assert_eq!(c.kill_signal, 2);
         assert_eq!(c.restart_kill_signal, Some(10));
         assert_eq!(c.final_kill_signal, 3);
-        assert_eq!(c.reload_signal, 35);
+        assert_eq!(c.reload_signal, rt_range().0 + 1);
         assert!(!c.send_sigkill && c.send_sighup && c.no_new_privileges);
         assert!(c.remain_after_exit && !c.guess_main_pid);
         assert_eq!(c.notify_access, NotifyAccess::All);
@@ -1511,17 +1554,118 @@ mod tests {
     fn signals() {
         assert_eq!(signal_name(15), "TERM");
         assert_eq!(signal_name(6), "ABRT");
-        assert_eq!(signal_name(37), "RTMIN+3");
         assert_eq!(signal_name(99), "99");
         assert_eq!(parse_signal("SIGTERM"), Some(15));
         assert_eq!(parse_signal("TERM"), Some(15));
         assert_eq!(parse_signal("9"), Some(9));
-        assert_eq!(parse_signal("SIGRTMIN"), Some(34));
-        assert_eq!(parse_signal("RTMIN+3"), Some(37));
-        assert_eq!(parse_signal("SIGRTMAX-1"), Some(63));
-        assert_eq!(parse_signal("RTMAX"), Some(64));
-        for bad in ["0", "65", "SIGFOO", "RTMIN+31", "RTMAX-31", "RTMINx"] {
+        for bad in [
+            "0",
+            "65",
+            "-1",
+            "SIGFOO",
+            "sigterm",
+            "term",
+            "Sigterm",
+            "SIGSIGTERM",
+        ] {
             assert_eq!(parse_signal(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn real_time_signals_follow_the_c_library_range() {
+        let (min, max) = rt_range();
+        assert!((KERNEL_SIGRTMIN..=KERNEL_SIGMAX).contains(&min), "{min}");
+        assert!(min < max && max == KERNEL_SIGMAX, "{min}..{max}");
+        // Whatever the C library this is built for (34 on glibc, 35 on musl).
+        for (name, n) in [
+            ("SIGRTMIN", min),
+            ("RTMIN", min),
+            ("SIGRTMIN+0", min),
+            ("RTMIN+3", min + 3),
+            ("SIGRTMAX", max),
+            ("RTMAX", max),
+            ("RTMAX-0", max),
+            ("SIGRTMAX-1", max - 1),
+        ] {
+            assert_eq!(parse_signal(name), Some(n), "{name}");
+        }
+        // The ends of the range, and one past each.
+        let width = max - min;
+        assert_eq!(parse_signal(&format!("SIGRTMIN+{width}")), Some(max));
+        assert_eq!(parse_signal(&format!("SIGRTMAX-{width}")), Some(min));
+        for bad in [
+            format!("SIGRTMIN+{}", width + 1),
+            format!("SIGRTMAX-{}", width + 1),
+            "RTMIN+99999999999".to_string(),
+            "RTMIN+".to_string(),
+            "RTMAX-".to_string(),
+            "RTMIN3".to_string(),
+            "RTMAX1".to_string(),
+            "RTMIN-1".to_string(),
+            "RTMAX+1".to_string(),
+            "RTMIN++1".to_string(),
+            "RTMAX--1".to_string(),
+            "RTMIN+ 1".to_string(),
+            "RTMIN+1x".to_string(),
+            "RTMINx".to_string(),
+            "rtmin+1".to_string(),
+            "SIGRTMIN +1".to_string(),
+        ] {
+            assert_eq!(parse_signal(&bad), None, "{bad}");
+        }
+        // Numbers: the kernel's whole range, whatever the C library keeps.
+        assert_eq!(parse_signal("32"), Some(32));
+        assert_eq!(parse_signal("64"), Some(64));
+        assert_eq!(signal_name(min), "RTMIN+0");
+        assert_eq!(signal_name(min + 3), "RTMIN+3");
+        assert_eq!(signal_name(max), format!("RTMIN+{width}"));
+        assert_eq!(signal_name(max + 1), (max + 1).to_string());
+        assert_eq!(signal_name(min - 1), (min - 1).to_string());
+    }
+
+    #[test]
+    fn real_time_kill_signals_in_a_unit() {
+        let (min, max) = rt_range();
+        let c = ok("[Service]\nKillSignal=SIGRTMIN+2\nRestartKillSignal=RTMAX-1\nFinalKillSignal=SIGRTMAX\nWatchdogSignal=RTMIN\n");
+        assert_eq!(c.kill_signal, min + 2);
+        assert_eq!(c.restart_kill_signal, Some(max - 1));
+        assert_eq!(c.final_kill_signal, max);
+        assert_eq!(c.watchdog_signal, min);
+        // Out of range: the bad-value warning, and the default.
+        let text = "[Service]\nExecStart=/a\nKillSignal=SIGRTMIN+99\nReloadSignal=SIGRTMAX-99\n";
+        let c = read("a.service", text).0;
+        assert_eq!((c.kill_signal, c.reload_signal), (SIGTERM, SIGHUP));
+        assert_eq!(
+            warned(text),
+            [
+                "KillSignal=SIGRTMIN+99: unknown signal",
+                "ReloadSignal=SIGRTMAX-99: unknown signal"
+            ]
+        );
+    }
+
+    #[test]
+    fn real_time_range_by_c_library() {
+        // glibc: 34..=64, so 30 steps; musl: 35..=64; bionic reserves up to 35.
+        for (min, max) in [(34, 64), (35, 64), (36, 64)] {
+            assert_eq!(parse_signal_in("RTMIN", min, max), Some(min));
+            assert_eq!(parse_signal_in("SIGRTMIN+1", min, max), Some(min + 1));
+            assert_eq!(parse_signal_in("RTMAX-2", min, max), Some(max - 2));
+            assert_eq!(parse_signal_in("RTMIN+99", min, max), None);
+            let width = max - min;
+            assert_eq!(
+                parse_signal_in(&format!("RTMIN+{width}"), min, max),
+                Some(max)
+            );
+            assert_eq!(
+                parse_signal_in(&format!("RTMIN+{}", width + 1), min, max),
+                None
+            );
+            assert_eq!(
+                parse_signal_in(&format!("RTMAX-{}", width + 1), min, max),
+                None
+            );
         }
     }
 
