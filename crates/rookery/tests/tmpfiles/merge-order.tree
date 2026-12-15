@@ -12,7 +12,7 @@
 ./same d 750 
 ./x d 700 
 ./y d 711 
-./zz d 640 
+./zz d 770 
 ./zz/f f 750 
 ./zz/s d 750 
 ./zz/s/g f 750 

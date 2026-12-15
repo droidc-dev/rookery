@@ -16,9 +16,9 @@ d /v/same 0750 - - -
 f /v/c 0644 - - - 100%%
 L /v/pl - - - - /a/%%/b
 f /v/q - - - - 'quoted arg'
-z /v/zz 0600 - -
+z /v/zz 0700 - -
 Z /v/zz 0750 - -
-z /v/zz 0640 - -
+z /v/zz 0770 - -
 f /v/a/new - - - - n
 R /v/a
 D /v/rm 0700 - - -
