@@ -1,0 +1,4 @@
+. d 755 
+./real d 711 
+./real/sub d 705 
+./viadir l 777 /v/real

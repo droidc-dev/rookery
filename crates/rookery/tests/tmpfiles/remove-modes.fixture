@@ -1,0 +1,21 @@
+--- setup
+mkdir -p $ROOT/v/Rdir/sub $ROOT/v/Ddir/sub $ROOT/v/d_exist $ROOT/v/Zd/s $ROOT/v/Ddir2/sub
+echo old > $ROOT/v/f_exist; chmod 600 $ROOT/v/f_exist; chmod 700 $ROOT/v/d_exist
+echo x > $ROOT/v/rm1; echo y > $ROOT/v/Rdir/sub/x; echo z > $ROOT/v/Ddir/file; echo w > $ROOT/v/Ddir/sub/q
+ln -s /old $ROOT/v/l_exist; ln -s /same $ROOT/v/l_same; chmod 777 $ROOT/v/Rdir
+echo 1 > $ROOT/v/Zd/f; echo 2 > $ROOT/v/Zd/s/g; echo q > $ROOT/v/zf; echo old > $ROOT/v/Ddir2/old
+chmod 600 $ROOT/v/Zd/f; chmod 700 $ROOT/v/Zd/s; chmod 600 $ROOT/v/zf
+--- flags
+--remove
+--- file usr/lib/tmpfiles.d/a.conf
+d /v/d_exist 0755 - - -
+f /v/f_exist 0644
+D /v/Ddir 0711 - - -
+L+ /v/l_exist - - - - /newplus
+F /v/F2 - - - - fresh2
+Z /v/Zd 0750 - - -
+z /v/zf 0640 - - -
+D /v/Ddir2 0755 - - -
+f /v/Ddir2/file2 0644 - - - new
+d /v/p/c 0700 - - -
+d /v/p 0750 - - -

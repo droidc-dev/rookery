@@ -1,0 +1,9 @@
+--- setup
+true
+--- flags
+--create
+--- file usr/lib/tmpfiles.d/a.conf
+f /v/viadir/file - - - - one
+d /v/real 0711 - - -
+L /v/viadir - - - - /v/real
+d /v/viadir/sub 0705 - - -

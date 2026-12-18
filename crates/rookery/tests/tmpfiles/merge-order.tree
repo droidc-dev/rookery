@@ -1,0 +1,23 @@
+. d 755 
+./a d 755 
+./a/new f 644 
+./b d 755 
+./b-late d 755 
+./b/c d 755 
+./c f 644 
+./lnk l 777 /nowhere
+./pl l 777 /a/%/b
+./q f 644 
+./rm d 700 
+./same d 750 
+./x d 700 
+./y d 711 
+./zz d 770 
+./zz/f f 750 
+./zz/s d 750 
+./zz/s/g f 750 
+./a/new => n
+./c => 100%
+./q => 'quoted arg'
+./zz/f => 1|
+./zz/s/g => 2|

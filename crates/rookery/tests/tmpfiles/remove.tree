@@ -1,0 +1,19 @@
+. d 755 
+./Ddir d 755 
+./Ddir2 d 755 
+./Ddir2/old f 644 
+./Ddir2/sub d 755 
+./Zd d 755 
+./Zd/f f 600 
+./Zd/s d 700 
+./Zd/s/g f 644 
+./d_exist d 700 
+./f_exist f 600 
+./l_exist l 777 /old
+./l_same l 777 /same
+./zf f 600 
+./Ddir2/old => old|
+./Zd/f => 1|
+./Zd/s/g => 2|
+./f_exist => old|
+./zf => q|
