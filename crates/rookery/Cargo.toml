@@ -16,4 +16,4 @@ rustix = { version = "1", features = ["event", "fs", "net", "process", "thread"]
 
 [dev-dependencies]
 # The notify end-to-end test's helper reads CLOCK_MONOTONIC for `MONOTONIC_USEC=`.
-rustix = { version = "1", features = ["time"] }
+rustix = { version = "=1.1.6", features = ["time"] }
