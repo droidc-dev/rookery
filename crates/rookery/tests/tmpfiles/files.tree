@@ -1,0 +1,34 @@
+. d 755 
+./Ddir d 755 
+./Ddir/file f 644 
+./Ddir/sub d 755 
+./Ddir/sub/q f 644 
+./Ddir2 d 755 
+./Ddir2/old f 644 
+./Ddir2/sub d 755 
+./Rdir d 777 
+./Rdir/sub d 755 
+./Rdir/sub/x f 644 
+./Zd d 755 
+./Zd/f f 600 
+./Zd/s d 700 
+./Zd/s/g f 644 
+./boot d 755 
+./d_exist d 700 
+./f_exist f 600 
+./l_exist l 777 /old
+./l_same l 777 /same
+./one d 750 
+./rm1 f 644 
+./three d 700 
+./two d 755 
+./zf f 600 
+./Ddir/file => z|
+./Ddir/sub/q => w|
+./Ddir2/old => old|
+./Rdir/sub/x => y|
+./Zd/f => 1|
+./Zd/s/g => 2|
+./f_exist => old|
+./rm1 => x|
+./zf => q|

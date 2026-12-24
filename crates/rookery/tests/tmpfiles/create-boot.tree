@@ -1,0 +1,42 @@
+. d 755 
+./Ddir d 711 
+./Ddir/file f 644 
+./Ddir/sub d 755 
+./Ddir/sub/q f 644 
+./Ddir2 d 755 
+./Ddir2/old f 644 
+./Ddir2/sub d 755 
+./F1 f 644 
+./Rdir d 777 
+./Rdir/sub d 755 
+./Rdir/sub/x f 644 
+./Zd d 755 
+./Zd/f f 600 
+./Zd/s d 700 
+./Zd/s/g f 644 
+./bootonly d 755 
+./d1 d 750 
+./d1/sub d 755 
+./d_exist d 500 
+./f1 f 640 
+./f_exist f 400 
+./l1 l 777 /target
+./l_exist l 777 /old
+./l_same l 777 /same
+./nodir d 755 
+./nodir/x d 755 
+./nodir2 d 755 
+./nodir2/x d 755 
+./rm1 f 644 
+./zf f 600 
+./Ddir/file => z|
+./Ddir/sub/q => w|
+./Ddir2/old => old|
+./F1 => fresh
+./Rdir/sub/x => y|
+./Zd/f => 1|
+./Zd/s/g => 2|
+./f1 => hello
+./f_exist => old|
+./rm1 => x|
+./zf => q|

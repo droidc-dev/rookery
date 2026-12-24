@@ -1,0 +1,28 @@
+--- setup
+mkdir -p $ROOT/v/Rdir/sub $ROOT/v/Ddir/sub $ROOT/v/d_exist $ROOT/v/Zd/s $ROOT/v/Ddir2/sub
+echo old > $ROOT/v/f_exist; chmod 600 $ROOT/v/f_exist; chmod 700 $ROOT/v/d_exist
+echo x > $ROOT/v/rm1; echo y > $ROOT/v/Rdir/sub/x; echo z > $ROOT/v/Ddir/file; echo w > $ROOT/v/Ddir/sub/q
+ln -s /old $ROOT/v/l_exist; ln -s /same $ROOT/v/l_same; chmod 777 $ROOT/v/Rdir
+echo 1 > $ROOT/v/Zd/f; echo 2 > $ROOT/v/Zd/s/g; echo q > $ROOT/v/zf; echo old > $ROOT/v/Ddir2/old
+chmod 600 $ROOT/v/Zd/f; chmod 700 $ROOT/v/Zd/s; chmod 600 $ROOT/v/zf
+--- flags
+--create
+--- file usr/lib/tmpfiles.d/a.conf
+d /v/d_exist - - - -
+f /v/f_exist
+z /v/zf 0640
+z /v/zf 0644
+f /v/np/deep/f1 0600 - - - hi
+D /v/Dn
+L /v/Rdir - - - - /x
+d /v/f_exist 0755
+f /v/Rdir/sub 0600
+d /v/mm
+f /v/mf
+L /v/ln
+L /v/ln2 - - - - -
+f /v/fa 0600 - - - one\ntwo
+d /v/x%%y 0755
+d "/v/quo ted" 0700
+x /v/skipped
+d /v/bad b

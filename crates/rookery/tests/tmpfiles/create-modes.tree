@@ -1,0 +1,36 @@
+. d 755 
+./Ddir d 711 
+./Ddir/file f 644 
+./Ddir/sub d 755 
+./Ddir/sub/q f 644 
+./Ddir2 d 755 
+./Ddir2/file2 f 644 
+./Ddir2/old f 644 
+./Ddir2/sub d 755 
+./F2 f 644 
+./Rdir d 777 
+./Rdir/sub d 755 
+./Rdir/sub/x f 644 
+./Zd d 750 
+./Zd/f f 750 
+./Zd/s d 750 
+./Zd/s/g f 750 
+./d_exist d 755 
+./f_exist f 644 
+./l_exist l 777 /newplus
+./l_same l 777 /same
+./p d 750 
+./p/c d 700 
+./rm1 f 644 
+./zf f 640 
+./Ddir/file => z|
+./Ddir/sub/q => w|
+./Ddir2/file2 => new
+./Ddir2/old => old|
+./F2 => fresh2
+./Rdir/sub/x => y|
+./Zd/f => 1|
+./Zd/s/g => 2|
+./f_exist => old|
+./rm1 => x|
+./zf => q|

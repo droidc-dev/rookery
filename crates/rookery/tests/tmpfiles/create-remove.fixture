@@ -1,0 +1,30 @@
+--- setup
+mkdir -p $ROOT/v/Rdir/sub $ROOT/v/Ddir/sub $ROOT/v/d_exist $ROOT/v/Zd/s $ROOT/v/Ddir2/sub
+echo old > $ROOT/v/f_exist; chmod 600 $ROOT/v/f_exist; chmod 700 $ROOT/v/d_exist
+echo x > $ROOT/v/rm1; echo y > $ROOT/v/Rdir/sub/x; echo z > $ROOT/v/Ddir/file; echo w > $ROOT/v/Ddir/sub/q
+ln -s /old $ROOT/v/l_exist; ln -s /same $ROOT/v/l_same; chmod 777 $ROOT/v/Rdir
+echo 1 > $ROOT/v/Zd/f; echo 2 > $ROOT/v/Zd/s/g; echo q > $ROOT/v/zf; echo old > $ROOT/v/Ddir2/old
+chmod 600 $ROOT/v/Zd/f; chmod 700 $ROOT/v/Zd/s; chmod 600 $ROOT/v/zf
+--- flags
+--create --remove
+--- file usr/lib/tmpfiles.d/a.conf
+d /v/d1 0750 - - -
+d /v/d1/sub - - - -
+d /v/d_exist 0755 - - -
+D /v/Ddir 0711 - - -
+f /v/f1 0640 - - - hello
+f /v/f_exist 0644 - - - ignored
+F /v/F1 0644 - - - fresh
+F /v/f_exist 0644 - - - truncated
+f+ /v/f_exist 0600 - - - plus
+L /v/l1 - - - - /target
+L /v/l_exist - - - - /new
+L+ /v/l_exist - - - - /newplus
+L /v/l_same - - - - /same
+r /v/rm1
+R /v/Rdir
+d! /v/bootonly 0755 - - -
+d- /v/nodir/x 0755 - - -
+d /v/nodir2/x 0755 - - -
+z /v/f_exist 0400 - -
+Z /v/d_exist 0500 - -
