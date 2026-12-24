@@ -24,6 +24,7 @@
 //! - [`time`]: time spans (`5s`, `1min 30s`, `infinity`).
 //! - [`calendar`]: calendar events (`Mon..Fri 09:00`, `daily`) and when one next elapses.
 //! - [`timer`]: a timer's `[Timer]` settings, typed, and when it next elapses.
+//! - [`tz`]: the system's time zone, for calendar events in local time.
 //! - [`job`]: the jobs a start or stop request becomes, and their order.
 //! - [`exec`]: what one `Exec*=` command runs as, and starting it.
 //! - [`executor`]: runs the planned jobs by unit type, driving each service's lifecycle.
@@ -56,6 +57,7 @@ pub mod time;
 pub mod timer;
 pub mod tmpfiles;
 pub mod track;
+pub mod tz;
 
 pub use loader::{LoadState, LoadedUnit, Loader};
 pub use name::{UnitName, UnitType};

@@ -23,7 +23,7 @@ use std::io::{self, Read as _};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::OFlags;
@@ -40,6 +40,12 @@ use crate::notify::NotifySocket;
 use crate::paths::Scope;
 use crate::specifier::SpecContext;
 use crate::track::Tracker;
+use crate::tz::Zone;
+
+/// How far the wall clock may run from the monotonic one before the executor is told the time
+/// again, and how long between tellings whatever they did.
+const CLOCK_DRIFT: Duration = Duration::from_secs(2);
+const CLOCK_CHECK: Duration = Duration::from_secs(15 * 60);
 
 /// How long [`Runner::step`] waits at most while processes are tracked, so those without a pidfd
 /// are noticed.
@@ -91,6 +97,8 @@ pub struct Runner {
     /// The descriptors of the notification being handled, for an [`FdStoreOp::Store`].
     incoming: Vec<OwnedFd>,
     timers: BTreeMap<UnitName, Instant>,
+    /// When the executor was last told the time: both clocks then.
+    clock: Option<(Instant, SystemTime)>,
     /// Job timeouts, by job id.
     job_timers: BTreeMap<u32, Instant>,
     /// Units whose start may wait for a `PIDFile=` to name the daemon, looked at again on each step
@@ -132,6 +140,7 @@ impl Runner {
             fd_stores: BTreeMap::new(),
             incoming: Vec::new(),
             timers: BTreeMap::new(),
+            clock: None,
             job_timers: BTreeMap::new(),
             pid_waits: BTreeMap::new(),
             finished: Vec::new(),
@@ -238,7 +247,32 @@ impl Runner {
         self.handle_processes();
         self.retry_pid_files();
         self.handle_notifications();
+        self.sync_clock();
         self.handle_timers();
+    }
+
+    /// Tells the executor what time it is, for `OnCalendar=` timers: at first, whenever the wall
+    /// clock and the monotonic one have drifted apart (the clock was set, or the machine was
+    /// suspended, which stops only the monotonic one), and every [`CLOCK_CHECK`] besides, for a
+    /// change of zone or of daylight saving.
+    fn sync_clock(&mut self) {
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        if let Some((at, then)) = self.clock {
+            let ran = now.saturating_duration_since(at);
+            let passed = wall.duration_since(then).unwrap_or(Duration::MAX);
+            let drift = passed.abs_diff(ran);
+            if drift < CLOCK_DRIFT && ran < CLOCK_CHECK {
+                return;
+            }
+        }
+        self.clock = Some((now, wall));
+        let unix = match wall.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+            Err(_) => return,
+        };
+        let offset = i64::from(Zone::system().offset_at(unix));
+        let effects = self.executor.set_wall_clock(now, unix, offset);
+        self.apply(effects);
     }
 
     fn wait(&self, timeout: Duration) {
