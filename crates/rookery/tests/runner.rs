@@ -183,16 +183,13 @@ fn running_a_target() {
     .map(|(k, v)| (k.to_string(), v))
     .collect();
     assert_eq!(results, expected);
+    // The timer runs: it waits an hour for a service that isn't there, so nothing is said.
     let log = r.take_log();
-    assert!(
-        log.iter()
-            .any(|l| l == "t.timer: not started: timer units are not supported by droidc yet"),
-        "{log:?}"
-    );
+    assert!(!log.iter().any(|l| l.starts_with("t.timer:")), "{log:?}");
 
     let state = |r: &Runner, unit: &str| r.executor().active_state(&n(unit));
     assert_eq!(state(r, "x.socket"), ActiveState::Active);
-    assert_eq!(state(r, "t.timer"), ActiveState::Inactive);
+    assert_eq!(state(r, "t.timer"), ActiveState::Active);
     assert_eq!(state(r, "fails.service"), ActiveState::Failed);
     assert_eq!(state(r, "needs-fails.service"), ActiveState::Inactive);
     // late.service ran after prep.service, with its own invocation id.
