@@ -11,9 +11,19 @@
 //! | `.service` | the lifecycle's start, after `Condition*=`/`Assert*=` | the lifecycle's stop |
 //! | `.target`, `.slice` | active at once, after `Condition*=`/`Assert*=` (slices do nothing else) | inactive at once |
 //! | `.socket`, `.mount`, `.device` | counted as active at once: the container provides mounts and devices, and sockets do no socket activation yet | inactive at once (bookkeeping only) |
-//! | `.timer`, `.path`, and anything else (`.automount`, `.swap`, `.scope` from a file) | skipped: done at once, the unit stays inactive, a notice is logged once per unit | done at once |
+//! | `.timer` | active at once, after `Condition*=`/`Assert*=`; while active it starts its unit each time it elapses (see "Timers" below) | inactive at once, its next elapse cancelled |
+//! | `.path`, and anything else (`.automount`, `.swap`, `.scope` from a file) | skipped: done at once, the unit stays inactive, a notice is logged once per unit | done at once |
 //!
-//! A skipped job finishes as done, so a `Requires=` on a timer doesn't fail what requires it. For
+//! Timers (#12). A timer's next elapse is the earliest of its monotonic settings and, once
+//! [`Executor::set_wall_clock`] has said what time it is, its `OnCalendar=` events; the caller is
+//! asked for it with [`Effect::Timer`], as for a service's timer. When it comes, a start of the
+//! timer's unit is queued as `OnFailure=` units are (mode `replace`, on a unit already up it does
+//! nothing) and the next elapse is worked out. `OnBootSec=` and `OnStartupSec=` both count from
+//! [`Executor::set_boot`]. A monotonic time already past when the timer starts elapses at once.
+//! A timer with nothing left to wait for stays active unless `RemainAfterElapse=no`.
+//! `Persistent=`, `WakeSystem=`, `AccuracySec=` and `RandomizedDelaySec=` are not acted on.
+//!
+//! A skipped job finishes as done, so a `Requires=` on a path unit doesn't fail what requires it. For
 //! the same reason a `Requisite=` check passes on every type in the last two rows, started or not.
 //!
 //! The rules for jobs, from `systemd.unit(5)`, and what the man page leaves open:
@@ -127,7 +137,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::condition::{self, Host, Outcome};
 use crate::exec::StopFacts;
@@ -141,6 +151,7 @@ use crate::notify::Notification;
 use crate::options;
 use crate::service::{can_reload, ExecCommand, ServiceConfig};
 use crate::specifier::SpecContext;
+use crate::timer::{Bases, TimerConfig};
 
 /// How a job ended, named as `JobRemoved` reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,10 +282,29 @@ enum Kind {
     Assumed {
         active: bool,
     },
+    /// A timer: while active, starts [`TimerUnit::unit`] each time it elapses.
+    Timer(Box<TimerUnit>),
     /// A type the stand-in doesn't run.
     Skipped {
         noticed: bool,
     },
+}
+
+/// A timer unit's state.
+#[derive(Debug)]
+struct TimerUnit {
+    config: TimerConfig,
+    /// The unit it starts.
+    unit: Option<UnitName>,
+    active: bool,
+    /// When this activation began, when it last elapsed, and when the unit it starts last came
+    /// up and went down since.
+    activated: Option<Instant>,
+    last: Option<Instant>,
+    unit_active: Option<Instant>,
+    unit_inactive: Option<Instant>,
+    /// When it elapses next, as last given in an [`Effect::Timer`].
+    due: Option<Instant>,
 }
 
 impl Kind {
@@ -292,6 +322,7 @@ impl Kind {
         match self {
             Kind::Service(s) => s.active_state(),
             Kind::Target { active: true } | Kind::Assumed { active: true } => ActiveState::Active,
+            Kind::Timer(t) if t.active => ActiveState::Active,
             _ => ActiveState::Inactive,
         }
     }
@@ -389,6 +420,12 @@ pub struct Executor {
     changes: VecDeque<Change>,
     /// Units whose state or job changed, so what they pulled in may no longer be needed.
     touched: BTreeSet<UnitName>,
+    /// What `OnBootSec=` and `OnStartupSec=` count from: when the executor was made, unless
+    /// [`Executor::set_boot`] said otherwise.
+    boot: Option<Instant>,
+    /// The wall clock: at this instant it was this many seconds since 1970 UTC, with local time
+    /// this many seconds ahead of UTC ([`Executor::set_wall_clock`]).
+    wall: Option<(Instant, i64, i64)>,
 }
 
 /// A unit's `ActiveState` changed in a way other units react to.
@@ -431,7 +468,7 @@ fn is_down(state: ActiveState) -> bool {
 fn runs(unit: &UnitName) -> bool {
     matches!(
         unit.ty(),
-        UnitType::Service | UnitType::Target | UnitType::Slice
+        UnitType::Service | UnitType::Target | UnitType::Slice | UnitType::Timer
     )
 }
 
@@ -454,6 +491,8 @@ impl Executor {
             effects: Vec::new(),
             changes: VecDeque::new(),
             touched: BTreeSet::new(),
+            boot: None,
+            wall: None,
         };
         ex.index_ordering();
         ex
@@ -913,7 +952,7 @@ impl Executor {
     fn start_blocked(&mut self, unit: &UnitName) -> Option<JobResult> {
         let checks = matches!(
             self.units.get(unit),
-            Some(Kind::Service(_) | Kind::Target { .. })
+            Some(Kind::Service(_) | Kind::Target { .. } | Kind::Timer(_))
         );
         if !checks {
             return None;
@@ -967,6 +1006,7 @@ impl Executor {
                 return;
             }
             Kind::Target { .. } | Kind::Assumed { .. } => self.set_active(unit, true, false),
+            Kind::Timer(_) => self.set_timer_active(unit, true, false, now),
             Kind::Skipped { .. } => self.notice_skipped(unit),
         }
         self.finish(unit, JobResult::Done, now);
@@ -983,6 +1023,7 @@ impl Executor {
                 return;
             }
             Kind::Target { .. } | Kind::Assumed { .. } => self.set_active(unit, false, true),
+            Kind::Timer(_) => self.set_timer_active(unit, false, true, now),
             Kind::Skipped { .. } => {}
         }
         self.stop_half_done(unit, now);
@@ -1013,6 +1054,7 @@ impl Executor {
                 return;
             }
             Kind::Target { .. } | Kind::Assumed { .. } => self.set_active(unit, false, false),
+            Kind::Timer(_) => self.set_timer_active(unit, false, false, now),
             Kind::Skipped { .. } => {}
         }
         self.finish(unit, JobResult::Done, now);
@@ -1050,6 +1092,27 @@ impl Executor {
                     self.log(format!("{unit}: {w}"));
                 }
                 Kind::Service(Box::new(Service::new(config)))
+            }
+            (Some(loaded), UnitType::Timer) => {
+                let (config, warnings) = TimerConfig::read(loaded);
+                for w in warnings {
+                    self.log(format!("{unit}: {w}"));
+                }
+                let target = crate::timer::triggered(loaded);
+                let triggered = UnitName::parse(&target).ok();
+                if triggered.is_none() {
+                    self.log(format!("{unit}: Unit={target} is not a unit name"));
+                }
+                Kind::Timer(Box::new(TimerUnit {
+                    config,
+                    unit: triggered,
+                    active: false,
+                    activated: None,
+                    last: None,
+                    unit_active: None,
+                    unit_inactive: None,
+                    due: None,
+                }))
             }
             // A service that didn't load can only be stopped, which has nothing to do.
             (None, UnitType::Service) => Kind::Target { active: false },
@@ -1100,6 +1163,147 @@ impl Executor {
         }
     }
 
+    /// Starts or stops a timer: a start begins a new activation and works out its first elapse.
+    fn set_timer_active(&mut self, unit: &UnitName, active: bool, returning: bool, now: Instant) {
+        let Some(Kind::Timer(t)) = self.units.get_mut(unit) else {
+            return;
+        };
+        let was = std::mem::replace(&mut t.active, active);
+        if active && !was {
+            t.activated = Some(now);
+            t.last = None;
+        }
+        if was != active {
+            self.changes.push_back(Change {
+                unit: unit.clone(),
+                went_down: (!active).then_some(ActiveState::Inactive),
+                came_up: active,
+                entered_failed: false,
+                returning,
+            });
+        }
+        self.arm_timer(unit, now);
+    }
+
+    /// Works out when an active timer elapses next and asks for [`Executor::timer`] then; a timer
+    /// that is not active, or has nothing left to wait for, has its request cancelled.
+    fn arm_timer(&mut self, unit: &UnitName, now: Instant) {
+        let boot = *self.boot.get_or_insert(now);
+        let wall = self.wall;
+        let Some(Kind::Timer(t)) = self.units.get_mut(unit) else {
+            return;
+        };
+        let mut due = None;
+        let mut notice = None;
+        if t.active {
+            let since = |at: Option<Instant>| at.map(|at| at.saturating_duration_since(boot));
+            let bases = Bases {
+                active: since(t.activated),
+                startup: Some(Duration::ZERO),
+                unit_active: since(t.unit_active),
+                unit_inactive: since(t.unit_inactive),
+            };
+            let monotonic = t
+                .config
+                .next_monotonic(&bases, since(t.last))
+                .and_then(|d| boot.checked_add(d));
+            let calendar = match wall {
+                Some((at, unix, offset)) => {
+                    let secs = i64::try_from(now.saturating_duration_since(at).as_secs())
+                        .unwrap_or(i64::MAX);
+                    t.config
+                        .next_calendar(unix.saturating_add(secs), offset)
+                        .and_then(|next| u64::try_from(next - unix).ok())
+                        .and_then(|d| at.checked_add(Duration::from_secs(d)))
+                }
+                None => {
+                    if !t.config.calendar.is_empty() && t.due.is_none() && t.last.is_none() {
+                        notice = Some(format!(
+                            "{unit}: OnCalendar= waits for the wall clock, which was not given"
+                        ));
+                    }
+                    None
+                }
+            };
+            due = [monotonic, calendar].into_iter().flatten().min();
+            if due.is_none() && t.last.is_some() && !t.config.remain_after_elapse {
+                // Nothing more to wait for: `RemainAfterElapse=no` lets the timer go.
+                t.active = false;
+                self.changes.push_back(Change {
+                    unit: unit.clone(),
+                    went_down: Some(ActiveState::Inactive),
+                    came_up: false,
+                    entered_failed: false,
+                    returning: false,
+                });
+            }
+        }
+        let Some(Kind::Timer(t)) = self.units.get_mut(unit) else {
+            return;
+        };
+        if t.due != due {
+            t.due = due;
+            self.effects.push(Effect::Timer {
+                unit: unit.clone(),
+                at: due,
+            });
+        }
+        if let Some(n) = notice {
+            self.log(n);
+        }
+    }
+
+    /// An active timer whose time has come: starts its unit and waits for the next time.
+    fn timer_elapsed(&mut self, unit: &UnitName, now: Instant) {
+        let Some(Kind::Timer(t)) = self.units.get_mut(unit) else {
+            return;
+        };
+        if !t.active || t.due.is_none_or(|due| due > now) {
+            // Fired early, or for a time since replaced: ask again for the right one.
+            t.due = None;
+            self.arm_timer(unit, now);
+            return;
+        }
+        t.last = Some(now);
+        t.due = None;
+        let target = t.unit.clone();
+        if let Some(target) = target {
+            let why = format!("{target}: starting: {unit} elapsed");
+            let mut queued = BTreeSet::new();
+            self.react_with(
+                &target,
+                JobType::Start,
+                JobMode::Replace,
+                why,
+                &mut queued,
+                now,
+            );
+        }
+        self.arm_timer(unit, now);
+    }
+
+    /// The timers that start `changed` note when it came up or went down, for
+    /// `OnUnitActiveSec=` and `OnUnitInactiveSec=`.
+    fn note_for_timers(&mut self, change: &Change, now: Instant) {
+        let timers: Vec<UnitName> = self
+            .units
+            .iter()
+            .filter(|(_, k)| matches!(k, Kind::Timer(t) if t.unit.as_ref() == Some(&change.unit)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for timer in timers {
+            if let Some(Kind::Timer(t)) = self.units.get_mut(&timer) {
+                if change.came_up {
+                    t.unit_active = Some(now);
+                }
+                if change.went_down.is_some() {
+                    t.unit_inactive = Some(now);
+                }
+            }
+            self.arm_timer(&timer, now);
+        }
+    }
+
     /// Queues what other units do when one changes state on its own or through a job: the jobs
     /// `BindsTo=`, `OnFailure=`, `OnSuccess=`, `Upholds=` and `StopWhenUnneeded=` call for. Each
     /// is planned with [`Transaction::plan_by_dependency`] against the units' state now, and its
@@ -1110,6 +1314,7 @@ impl Executor {
         let mut queued = BTreeSet::new();
         loop {
             if let Some(change) = self.changes.pop_front() {
+                self.note_for_timers(&change, now);
                 self.react(&change, &mut queued, now);
             } else if let Some(unit) = self.touched.pop_first() {
                 self.stop_unneeded(&unit, &mut queued, now);
@@ -1768,8 +1973,50 @@ impl Executor {
 
     /// The unit's timer from the last [`Effect::Timer`] fired.
     pub fn timer(&mut self, unit: &UnitName, now: Instant) -> Vec<Effect> {
-        self.with_service(unit, now, |s| s.timer(now));
+        if matches!(self.units.get(unit), Some(Kind::Timer(_))) {
+            self.timer_elapsed(unit, now);
+        } else {
+            self.with_service(unit, now, |s| s.timer(now));
+        }
         self.settled(now)
+    }
+
+    /// Says when the machine started, for `OnBootSec=` and `OnStartupSec=`. Without it they
+    /// count from the first time a timer is started.
+    pub fn set_boot(&mut self, boot: Instant) {
+        self.boot = Some(boot);
+    }
+
+    /// Says what time it is: `unix` seconds since 1970 UTC at `now`, with local time
+    /// `utc_offset` seconds ahead of UTC. `OnCalendar=` timers wait until this is first called,
+    /// and every active timer's next elapse is worked out again each time: call it when the
+    /// clock is set, the zone or its daylight saving changes, and after the machine was
+    /// suspended, when the wall clock has moved on and `now` has not.
+    pub fn set_wall_clock(&mut self, now: Instant, unix: i64, utc_offset: i64) -> Vec<Effect> {
+        self.wall = Some((now, unix, utc_offset));
+        let timers: Vec<UnitName> = self
+            .units
+            .iter()
+            .filter(|(_, k)| matches!(k, Kind::Timer(t) if t.active))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for timer in timers {
+            self.arm_timer(&timer, now);
+        }
+        self.settled(now)
+    }
+
+    /// The earliest time an active timer elapses, and whether one elapsing then asked to wake a
+    /// suspended system (`WakeSystem=`).
+    #[must_use]
+    pub fn next_timer(&self) -> Option<(Instant, bool)> {
+        self.units
+            .values()
+            .filter_map(|k| match k {
+                Kind::Timer(t) if t.active => t.due.map(|due| (due, t.config.wake_system)),
+                _ => None,
+            })
+            .min_by_key(|&(due, wake)| (due, !wake))
     }
 
     /// `Type=forking`: the daemon found for `unit`, if any; `left` is whether the unit has any
@@ -2072,6 +2319,7 @@ mod tests {
                 "s.slice start done",
                 "sw.swap start done",
                 "t.timer start done",
+                "t.timer timer on",
                 "x.socket start done",
             ]
         );
@@ -2085,7 +2333,6 @@ mod tests {
                 "log am.automount: not started: automount units are not supported by droidc yet",
                 "log p.path: not started: path units are not supported by droidc yet",
                 "log sw.swap: not started: swap units are not supported by droidc yet",
-                "log t.timer: not started: timer units are not supported by droidc yet",
             ]
         );
         for (unit, state) in [
@@ -2094,7 +2341,7 @@ mod tests {
             ("m.mount", "active"),
             ("d.device", "active"),
             ("s.slice", "active"),
-            ("t.timer", "inactive"),
+            ("t.timer", "active"),
             ("p.path", "inactive"),
             ("am.automount", "inactive"),
             ("sw.swap", "inactive"),
@@ -2102,8 +2349,8 @@ mod tests {
             assert_eq!(t.state(unit), state, "{unit}");
         }
         // Skipped units stay inactive, so they are planned again, but the notice is logged once.
-        let effects = t.request("t.timer", JobType::Start);
-        assert_eq!(effects, ["t.timer start done"]);
+        let effects = t.request("p.path", JobType::Start);
+        assert_eq!(effects, ["p.path start done"]);
         // Stops are bookkeeping.
         // Stopping a requirement stops what requires it.
         assert_eq!(
@@ -2111,7 +2358,12 @@ mod tests {
             ["a.target stop done", "x.socket stop done"]
         );
         assert_eq!(t.state("x.socket"), "inactive");
-        assert_eq!(t.request("t.timer", JobType::Stop), ["t.timer stop done"]);
+        // Stopping a timer cancels its next elapse.
+        assert_eq!(
+            t.request("t.timer", JobType::Stop),
+            ["t.timer timer off", "t.timer stop done"]
+        );
+        assert_eq!(t.state("t.timer"), "inactive");
         assert!(t.ex.jobs().is_empty());
     }
 
@@ -2360,11 +2612,11 @@ mod tests {
         let mut t = units(&[
             (
                 "a.target",
-                "Requisite=m.mount x.socket t.timer\nAfter=m.mount x.socket t.timer\n",
+                "Requisite=m.mount x.socket t.path\nAfter=m.mount x.socket t.path\n",
             ),
             ("m.mount", "[Mount]\nWhat=/dev/sda\nWhere=/m\n"),
             ("x.socket", "[Socket]\nListenStream=/run/x\n"),
-            ("t.timer", "[Timer]\nOnBootSec=1\n"),
+            ("t.path", "[Path]\nPathExists=/p\n"),
         ]);
         let effects = t.request("a.target", JobType::Start);
         let mut done: Vec<&String> = effects.iter().filter(|e| !e.starts_with("log ")).collect();
@@ -2374,7 +2626,7 @@ mod tests {
             [
                 "a.target start done",
                 "m.mount verify-active done",
-                "t.timer verify-active done",
+                "t.path verify-active done",
                 "x.socket verify-active done",
             ]
         );
@@ -3246,7 +3498,7 @@ mod tests {
         let mut t = units(&[
             ("a.target", ""),
             ("x.socket", "[Socket]\nListenStream=/run/x\n"),
-            ("t.timer", "[Timer]\nOnBootSec=1\n"),
+            ("t.path", "[Path]\nPathExists=/p\n"),
         ]);
         assert_eq!(
             t.request("a.target", JobType::Restart),
@@ -3266,21 +3518,141 @@ mod tests {
             ]
         );
         assert_eq!(t.state("x.socket"), "active");
-        let effects = t.request("t.timer", JobType::Restart);
+        let effects = t.request("t.path", JobType::Restart);
         assert_eq!(
             effects,
             [
-                "log t.timer: ignoring OnBootSec=1 (not implemented yet)",
-                "log t.timer: not started: timer units are not supported by droidc yet",
-                "t.timer start done"
+                "log t.path: ignoring PathExists=/p (not implemented yet)",
+                "log t.path: not started: path units are not supported by droidc yet",
+                "t.path start done"
             ]
         );
-        assert_eq!(t.state("t.timer"), "inactive");
+        assert_eq!(t.state("t.path"), "inactive");
         // A try-restart of one that is up is a restart.
         assert_eq!(
             t.request("a.target", JobType::TryRestart),
             ["a.target restart done"]
         );
+    }
+
+    /// #12: an active timer starts its unit each time it elapses, and works out the next time
+    /// from when that unit last came up.
+    #[test]
+    fn a_timer_starts_its_unit_each_time_it_elapses() {
+        let mut t = units(&[
+            ("a.timer", "[Timer]\nOnActiveSec=10\nOnUnitActiveSec=30\n"),
+            (
+                "a.service",
+                "[Service]\nType=oneshot\nExecStart=/bin/tick\n",
+            ),
+        ]);
+        let begin = t.now;
+        t.ex.set_boot(begin);
+        assert_eq!(
+            t.request("a.timer", JobType::Start),
+            ["a.timer timer on", "a.timer start done"]
+        );
+        assert_eq!(t.state("a.timer"), "active");
+        assert_eq!(
+            t.ex.next_timer(),
+            Some((begin + Duration::from_secs(10), false))
+        );
+        // Asked too early, nothing starts and the same time stands.
+        t.now = begin + Duration::from_secs(5);
+        let early = show(&t.ex.timer(&n("a.timer"), t.now));
+        assert_eq!(early, ["a.timer timer on"]);
+        assert_eq!(t.state("a.service"), "inactive");
+
+        t.now = begin + Duration::from_secs(10);
+        let effects = show(&t.ex.timer(&n("a.timer"), t.now));
+        assert_eq!(logs(&effects), ["a.service: starting: a.timer elapsed"]);
+        assert!(
+            effects.contains(&"a.service spawn Main /bin/tick".to_string()),
+            "{effects:?}"
+        );
+        // The service came up at 10: thirty seconds on from that.
+        assert_eq!(
+            t.ex.next_timer(),
+            Some((begin + Duration::from_secs(40), false))
+        );
+        t.spawned("a.service", Role::Main, 7);
+        t.exit("a.service", 7, 0);
+
+        t.now = begin + Duration::from_secs(40);
+        let effects = show(&t.ex.timer(&n("a.timer"), t.now));
+        assert!(
+            effects.contains(&"a.service spawn Main /bin/tick".to_string()),
+            "{effects:?}"
+        );
+        assert_eq!(
+            t.ex.next_timer(),
+            Some((begin + Duration::from_secs(70), false))
+        );
+
+        // Stopped, it elapses no more.
+        t.request("a.timer", JobType::Stop);
+        assert_eq!(t.ex.next_timer(), None);
+        assert!(logs(&show(&t.ex.timer(&n("a.timer"), t.now))).is_empty());
+    }
+
+    /// `OnCalendar=` waits for the wall clock, and follows it when it is set again.
+    #[test]
+    fn a_calendar_timer_follows_the_wall_clock() {
+        let mut t = units(&[
+            (
+                "wake.timer",
+                "[Timer]\nOnCalendar=*-*-* 07:00\nUnit=alarm.service\nWakeSystem=yes\n",
+            ),
+            (
+                "alarm.service",
+                "[Service]\nType=oneshot\nExecStart=/bin/ring\n",
+            ),
+        ]);
+        let effects = t.request("wake.timer", JobType::Start);
+        assert!(
+            effects.contains(
+                &"log wake.timer: OnCalendar= waits for the wall clock, which was not given"
+                    .to_string()
+            ),
+            "{effects:?}"
+        );
+        assert_eq!(t.ex.next_timer(), None);
+        // 2026-12-24 00:00:00 UTC, local time two hours ahead: 07:00 local is in five hours.
+        let midnight = 1_798_070_400;
+        let set = show(&t.ex.set_wall_clock(t.now, midnight, 7200));
+        assert_eq!(set, ["wake.timer timer on"]);
+        let hour = Duration::from_secs(3600);
+        assert_eq!(t.ex.next_timer(), Some((t.now + 5 * hour, true)));
+        // Suspended for four and a half hours: the monotonic clock stood still, the wall clock
+        // did not, and the caller says so.
+        t.ex.set_wall_clock(t.now, midnight + 4 * 3600 + 1800, 7200);
+        assert_eq!(t.ex.next_timer(), Some((t.now + hour / 2, true)));
+        t.now += hour / 2;
+        let effects = show(&t.ex.timer(&n("wake.timer"), t.now));
+        assert_eq!(
+            logs(&effects),
+            ["alarm.service: starting: wake.timer elapsed"]
+        );
+        // And again the next day.
+        assert_eq!(t.ex.next_timer(), Some((t.now + 24 * hour, true)));
+    }
+
+    #[test]
+    fn a_timer_with_nothing_left_goes_inactive_only_if_it_asks_to() {
+        for (setting, state) in [("", "active"), ("RemainAfterElapse=no\n", "inactive")] {
+            let mut t = units(&[
+                ("a.timer", &format!("[Timer]\nOnActiveSec=1\n{setting}")),
+                (
+                    "a.service",
+                    "[Service]\nType=oneshot\nExecStart=/bin/once\n",
+                ),
+            ]);
+            t.request("a.timer", JobType::Start);
+            t.now += Duration::from_secs(1);
+            t.ex.timer(&n("a.timer"), t.now);
+            assert_eq!(t.state("a.timer"), state, "{setting:?}");
+            assert_eq!(t.ex.next_timer(), None);
+        }
     }
 
     #[test]
@@ -3752,13 +4124,13 @@ mod tests {
     /// (`tests/differential/bindsto-condition.case`, `bindsto-inactive.case`): a start ordered
     /// after it fails with `dependency` before it runs, and a unit not ordered after it is stopped
     /// once it is active. Types the stand-in doesn't run neither fail nor stop anything, as they
-    /// don't fail a `Requisite=` check, and a timer bound to the skipped unit is skipped as ever.
+    /// don't fail a `Requisite=` check, and a path unit bound to the skipped unit is skipped as ever.
     #[test]
     fn binds_to_a_unit_a_condition_skipped() {
         let mut t = units(&[
             (
                 "all.target",
-                "Wants=a.target c.target d.target e.target y.timer\n",
+                "Wants=a.target c.target d.target e.target y.path\n",
             ),
             (
                 "b.service",
@@ -3766,10 +4138,10 @@ mod tests {
             ),
             ("a.target", "BindsTo=b.service\nAfter=b.service\n"),
             ("c.target", "BindsTo=b.service\n"),
-            ("d.target", "BindsTo=x.timer\nAfter=x.timer\n"),
-            ("e.target", "BindsTo=x.timer\n"),
-            ("x.timer", ""),
-            ("y.timer", "BindsTo=b.service\nAfter=b.service\n"),
+            ("d.target", "BindsTo=x.path\nAfter=x.path\n"),
+            ("e.target", "BindsTo=x.path\n"),
+            ("x.path", ""),
+            ("y.path", "BindsTo=b.service\nAfter=b.service\n"),
         ]);
         let effects = t.request("all.target", JobType::Start);
         let logs = logs(&effects);
@@ -3784,7 +4156,7 @@ mod tests {
             "a.target start dependency",
             "c.target start done",
             "c.target stop done",
-            "y.timer start done",
+            "y.path start done",
         ] {
             assert!(effects.contains(&job.to_string()), "{job}: {effects:?}");
         }

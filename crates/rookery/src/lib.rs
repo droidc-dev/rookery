@@ -22,6 +22,9 @@
 //! - [`notify`]: the `sd_notify` socket and its messages.
 //! - [`fdstore`]: the descriptors a service stored with `FDSTORE=1`, for its next start.
 //! - [`time`]: time spans (`5s`, `1min 30s`, `infinity`).
+//! - [`calendar`]: calendar events (`Mon..Fri 09:00`, `daily`) and when one next elapses.
+//! - [`timer`]: a timer's `[Timer]` settings, typed, and when it next elapses.
+//! - [`tz`]: the system's time zone, for calendar events in local time.
 //! - [`job`]: the jobs a start or stop request becomes, and their order.
 //! - [`exec`]: what one `Exec*=` command runs as, and starting it.
 //! - [`executor`]: runs the planned jobs by unit type, driving each service's lifecycle.
@@ -31,6 +34,7 @@
 //! - [`sysusers`]: which `sysusers.d(5)` files apply.
 //! - [`tmpfiles`]: which `tmpfiles.d(5)` files apply, merged for the image's own `systemd-tmpfiles`.
 
+pub mod calendar;
 pub mod condition;
 pub mod exec;
 pub mod executor;
@@ -50,8 +54,10 @@ pub mod specifier;
 pub mod syntax;
 pub mod sysusers;
 pub mod time;
+pub mod timer;
 pub mod tmpfiles;
 pub mod track;
+pub mod tz;
 
 pub use loader::{LoadState, LoadedUnit, Loader};
 pub use name::{UnitName, UnitType};
