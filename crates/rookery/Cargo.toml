@@ -13,6 +13,9 @@ publish = false
 # spawner and process tracking: setsid, NoNewPrivileges, the subreaper, waitpid, signals and pidfds;
 # the runner's poll and its read of a `PIDFile=`.
 rustix = { version = "1", features = ["event", "fs", "net", "process", "thread"] }
+# `waitid` for the orphan reaper's peek only: rustix's `WaitIdStatus` doesn't expose the pid it
+# found. Already in the lock through rustix, so no new crate enters the build.
+libc = { version = "0.2", default-features = false }
 
 [dev-dependencies]
 # The notify end-to-end test's helper reads CLOCK_MONOTONIC for `MONOTONIC_USEC=`.

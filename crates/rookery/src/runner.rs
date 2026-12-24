@@ -8,7 +8,9 @@
 //!
 //! The process running a [`Runner`] should be a child subreaper ([`crate::track::become_subreaper`])
 //! so the daemons its services leave behind come back to it; that setting is process-wide, so the
-//! runner doesn't make it on its own. It never waits for children it didn't start.
+//! runner doesn't make it on its own. By default it never waits for children it didn't start. A
+//! manager that owns its whole process (nothing else in it waits for children) turns on
+//! [`Runner::reap_orphans`], so the orphans no unit claims don't stay zombies.
 //!
 //! Not here yet: `Type=dbus` readiness (nothing in this crate watches the bus; the manager that does
 //! calls [`Runner::bus_name_acquired`]) and `systemd1` on D-Bus.
@@ -156,6 +158,13 @@ impl Runner {
     /// Adds units the manager loaded since, so requests can name them.
     pub fn merge(&mut self, graph: DependencyGraph) {
         self.executor.merge(graph);
+    }
+
+    /// Reaps the children no unit tracks, by pid with the status discarded and a line in
+    /// [`Runner::take_log`], and leaves the tracked ones to the tracker so their statuses reach the
+    /// units. Off by default; see [`Tracker::set_reap_orphans`] for what the process must be.
+    pub fn reap_orphans(&mut self, enabled: bool) {
+        self.tracker.set_reap_orphans(enabled);
     }
 
     #[must_use]
@@ -308,7 +317,9 @@ impl Runner {
     }
 
     fn handle_processes(&mut self) {
-        for event in self.tracker.poll() {
+        let events = self.tracker.poll();
+        self.log.extend(self.tracker.take_log());
+        for event in events {
             let now = Instant::now();
             let effects = match event {
                 crate::track::Event::Exited {

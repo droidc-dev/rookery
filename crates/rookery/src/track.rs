@@ -11,10 +11,16 @@
 //! - An orphan re-parented to the manager is claimed by the `$INVOCATION_ID` in its
 //!   `/proc/<pid>/environ`, which survives `setsid` and double forks. A process that clears its
 //!   environment and double-forks escapes, as it does today.
-//! - Only the manager's own children are reaped, each by its pid: never `waitpid(-1)`, which would
-//!   take children that aren't the tracker's (another part of the manager, or another test). Other
+//! - Children are reaped each by its pid, never with `waitpid(-1)`, which would take the status of
+//!   a child that is the tracker's, or one another part of the manager waits for. By default only
+//!   the tracked ones are waited for (the orphan reaper above is the one exception). Other
 //!   tracked processes are reaped by their parents; the tracker notices them gone from `/proc`,
 //!   checking the start time so a reused pid isn't mistaken for the old process.
+//! - With [`Tracker::set_reap_orphans`] (opt-in, for a manager that owns its whole process), a
+//!   child nobody tracks is reaped by its pid and its status discarded. Each poll first peeks at
+//!   the waitable children with `waitid(P_ALL, WEXITED | WNOHANG | WNOWAIT)`; a tracked pid is left
+//!   for the tracker's own `waitpid(pid)`, so its status reaches the lifecycle, and only an
+//!   unknown pid is waited for. Without it the unclaimed orphans stay zombies, as before.
 //! - A pidfd is kept for each child, where the kernel and proot allow `pidfd_open`, so a driver can
 //!   wake when one exits ([`Tracker::wake_fds`]) and signals reach the right process. Elsewhere,
 //!   and on Android, where rustix offers no pidfds, it polls.
@@ -45,6 +51,13 @@ pub fn become_subreaper() -> io::Result<()> {
     rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
     Ok(())
 }
+
+/// How many unknown children one poll reaps, so a flood of orphans can't hold up the runner.
+const MAX_ORPHANS_PER_POLL: usize = 1024;
+
+/// How many times one poll lets the tracker take a tracked child that stood in front of an unknown
+/// one (see [`Tracker::reap_unclaimed`]) before it leaves the rest for the next poll.
+const MAX_PEEK_ROUNDS: usize = 3;
 
 /// A signal number as rustix's type: the standard signals by name, and the kernel's real-time
 /// signals (32 to 64, which rustix only builds unchecked).
@@ -137,6 +150,10 @@ pub struct Tracker {
     invocations: BTreeMap<String, UnitName>,
     /// Units that had processes at the last poll.
     populated: BTreeSet<UnitName>,
+    /// Whether children nobody tracks are reaped (see [`Tracker::set_reap_orphans`]).
+    reap_orphans: bool,
+    /// Lines about what the tracker did on its own, taken with [`Tracker::take_log`].
+    log: Vec<String>,
 }
 
 impl Default for Tracker {
@@ -166,7 +183,31 @@ impl Tracker {
             procs: BTreeMap::new(),
             invocations: BTreeMap::new(),
             populated: BTreeSet::new(),
+            reap_orphans: false,
+            log: Vec::new(),
         }
+    }
+
+    /// Turns the orphan reaper on or off. It is off by default: the library never takes a child
+    /// that isn't tracked unless the manager asks.
+    ///
+    /// On, every [`Tracker::poll`] reaps each child of the process that is not tracked, by its pid,
+    /// and throws its status away, logging a line ([`Tracker::take_log`]). That is the orphans
+    /// nobody claims (re-parented to the subreaper without the unit's `$INVOCATION_ID`, or already
+    /// zombies when first looked at), and also the children of a unit that was
+    /// [`forgotten`](Tracker::forget). Only enable it in a process that is a child subreaper
+    /// ([`become_subreaper`]) and whose own code doesn't wait for children it starts without
+    /// tracking them: a status taken here never reaches the code that waits for it, and the pid may
+    /// be someone else's by then. Spawn and [`Tracker::track`] a child before the next poll, and
+    /// poll from the thread that spawns. A tracker over a fake `/proc` ([`Tracker::with_proc`])
+    /// has no real children and never waits.
+    pub fn set_reap_orphans(&mut self, enabled: bool) {
+        self.reap_orphans = enabled;
+    }
+
+    /// The lines logged since the last call: the orphans that were reaped.
+    pub fn take_log(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.log)
     }
 
     /// Tracks `pid`, a child the manager started for `unit`, and remembers the unit's
@@ -287,10 +328,22 @@ impl Tracker {
     }
 
     /// Reaps exited children, claims re-parented orphans and new descendants, drops processes
-    /// that are gone, and reports what ended.
+    /// that are gone, and reports what ended. With [`Tracker::set_reap_orphans`], also reaps the
+    /// children nobody tracks, after the tracked ones, so a tracked child's status is never taken.
     pub fn poll(&mut self) -> Vec<Event> {
         let mut events = self.reap();
         self.refresh();
+        if self.reap_orphans && self.real {
+            for _ in 0..MAX_PEEK_ROUNDS {
+                if !self.reap_unclaimed() {
+                    break;
+                }
+                // A tracked child exited since `reap` looked, or was found to be ours by `refresh`
+                // only now: take it, and look again.
+                events.extend(self.reap());
+                self.refresh();
+            }
+        }
         events.extend(self.prune());
         for unit in self.populated.clone() {
             if self.is_empty(&unit) {
@@ -335,6 +388,40 @@ impl Tracker {
             return Err(Errno::SRCH.into());
         }
         Ok(kill_process(raw_pid(pid).ok_or(Errno::SRCH)?, sig)?)
+    }
+
+    /// Reaps the children nobody tracks. Returns whether it stopped at a tracked child that has
+    /// exited, which the caller takes with [`Tracker::reap`] before calling again.
+    ///
+    /// `waitid(P_ALL, .., WNOWAIT)` reports the first waitable child without consuming it, so a
+    /// tracked child at the front of the queue hides the ones behind it until it is reaped; the
+    /// tracked pid is never waited for here, and the rest wait for the next round or poll.
+    fn reap_unclaimed(&mut self) -> bool {
+        for _ in 0..MAX_ORPHANS_PER_POLL {
+            let Ok(Some(pid)) = peek_exited() else {
+                return false;
+            };
+            if self.procs.contains_key(&pid) {
+                return true;
+            }
+            let Some(p) = raw_pid(pid) else {
+                return false;
+            };
+            // By its pid. If another thread took it meanwhile there is nothing to reap; don't peek
+            // at the same child again and again.
+            let Ok(Some((_, status))) = waitpid(Some(p), WaitOptions::NOHANG) else {
+                return false;
+            };
+            let how = match (status.exit_status(), status.terminating_signal()) {
+                (Some(code), _) => format!("exited with status {code}"),
+                (_, Some(signal)) => format!("killed by signal {signal}"),
+                _ => "ended".to_string(),
+            };
+            self.log.push(format!(
+                "reaped orphan pid {pid}, which no unit tracks: {how}"
+            ));
+        }
+        false
     }
 
     /// Waits, without blocking, for each tracked child.
@@ -484,6 +571,33 @@ impl Tracker {
     fn stat(&self, pid: u32) -> Option<Stat> {
         read_stat(&self.proc, pid)
     }
+}
+
+/// The pid of a child of the process that has exited and not been waited for yet, without waiting
+/// for it: `waitid(P_ALL, WEXITED | WNOHANG | WNOWAIT)`. `None` when there is none, or no children.
+fn peek_exited() -> io::Result<Option<u32>> {
+    // SAFETY: `siginfo_t` is plain data, valid when zeroed; `waitid` writes into it. The pointer
+    // is to a local that outlives the call.
+    let (result, pid) = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let result = libc::waitid(
+            libc::P_ALL,
+            0,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        (result, info.si_pid())
+    };
+    if result == -1 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            // No children at all; or interrupted, and the next poll looks again.
+            Some(libc::ECHILD | libc::EINTR) => Ok(None),
+            _ => Err(error),
+        };
+    }
+    // With `WNOHANG` and nothing waitable, `waitid` succeeds and leaves `si_pid` zero.
+    Ok(u32::try_from(pid).ok().filter(|pid| *pid != 0))
 }
 
 /// A pidfd for `pid`, where the kernel (and proot) allow one.
