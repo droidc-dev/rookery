@@ -441,8 +441,11 @@ impl<'a> GraphBuilder<'a> {
                     }
                 }
                 if defaults {
-                    self.add(unit, DependencyKind::Requires, "sysinit.target", true);
-                    self.add(unit, DependencyKind::After, "sysinit.target", true);
+                    // The user manager has no early boot to wait for, and systemd adds nothing there.
+                    if self.facts.scope == Scope::System {
+                        self.add(unit, DependencyKind::Requires, "sysinit.target", true);
+                        self.add(unit, DependencyKind::After, "sysinit.target", true);
+                    }
                     self.add(unit, DependencyKind::Before, "timers.target", true);
                     self.add(unit, DependencyKind::Conflicts, "shutdown.target", true);
                     self.add(unit, DependencyKind::Before, "shutdown.target", true);
@@ -999,6 +1002,21 @@ mod tests {
             .map(|d| d.to.to_string())
             .collect();
         assert_eq!(before, ["a.service"]);
+    }
+
+    #[test]
+    fn only_the_system_managers_timers_wait_for_sysinit() {
+        let (t, l) = setup();
+        t.write("units/a.timer", "[Timer]\nOnBootSec=1\n");
+        t.write("units/a.service", "[Unit]\nDefaultDependencies=no\n");
+        let requires = |scope| {
+            DependencyGraph::load(&l, &n("a.timer"), scope)
+                .of(&n("a.timer"), DependencyKind::Requires)
+                .map(|d| d.to.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(requires(Scope::System), ["sysinit.target"]);
+        assert_eq!(requires(Scope::User), [""; 0]);
     }
 
     #[test]
