@@ -422,6 +422,32 @@ impl<'a> GraphBuilder<'a> {
                 self.add(unit, DependencyKind::Conflicts, "shutdown.target", true);
                 self.add(unit, DependencyKind::Before, "shutdown.target", true);
             }
+            UnitType::Timer => {
+                // `systemd.timer(5)`: a timer is ordered before the unit it activates, whatever
+                // `DefaultDependencies=` says. The executor starts that unit when the timer
+                // elapses, and plans the start on this graph, so it is loaded and followed too.
+                let target = crate::timer::triggered(unit);
+                self.add(unit, DependencyKind::Before, &target, true);
+                if let Ok(name) = UnitName::parse(&target) {
+                    let to = match self.ids.get(&name) {
+                        Some(id) => id.clone(),
+                        None => self.insert(&name, true),
+                    };
+                    if !self.units.contains_key(&to) {
+                        self.insert(&to, true);
+                    }
+                    if self.walked.insert(to.clone()) {
+                        self.queue.push_back(to);
+                    }
+                }
+                if defaults {
+                    self.add(unit, DependencyKind::Requires, "sysinit.target", true);
+                    self.add(unit, DependencyKind::After, "sysinit.target", true);
+                    self.add(unit, DependencyKind::Before, "timers.target", true);
+                    self.add(unit, DependencyKind::Conflicts, "shutdown.target", true);
+                    self.add(unit, DependencyKind::Before, "shutdown.target", true);
+                }
+            }
             _ => {}
         }
     }
@@ -941,6 +967,38 @@ mod tests {
         );
         broken.merge(load(&l, "d.service"));
         assert_eq!(broken.warnings().len(), 1);
+    }
+
+    /// `systemd.timer(5)`: a timer is ordered before the unit it activates. The executor starts
+    /// that unit on this graph, so it and what it pulls in are loaded.
+    #[test]
+    fn follows_the_unit_a_timer_activates() {
+        let (t, l) = setup();
+        t.write(
+            "units/a.timer",
+            "[Unit]\nDefaultDependencies=no\n[Timer]\nOnBootSec=1\n",
+        );
+        t.write(
+            "units/a.service",
+            "[Unit]\nDefaultDependencies=no\nWants=dep.service\n",
+        );
+        t.write("units/dep.service", "[Unit]\nDefaultDependencies=no\n");
+        t.write(
+            "units/b.timer",
+            "[Unit]\nDefaultDependencies=no\n[Timer]\nOnBootSec=1\nUnit=other.target\n",
+        );
+        t.write("units/other.target", "[Unit]\nDefaultDependencies=no\n");
+        let mut g = load(&l, "a.timer");
+        g.merge(load(&l, "b.timer"));
+        let name = |s: &str| UnitName::parse(s).unwrap();
+        for unit in ["a.service", "dep.service", "other.target"] {
+            assert!(g.unit(&name(unit)).is_some(), "{unit} is loaded");
+        }
+        let before: Vec<String> = g
+            .of(&name("a.timer"), DependencyKind::Before)
+            .map(|d| d.to.to_string())
+            .collect();
+        assert_eq!(before, ["a.service"]);
     }
 
     #[test]

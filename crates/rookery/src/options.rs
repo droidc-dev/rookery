@@ -304,6 +304,19 @@ const CGROUP: &[&str] = &[
     "NUMAMask",
 ];
 
+/// The `[Timer]` settings [`crate::timer`] reads and the executor acts on. `Persistent=` and
+/// `WakeSystem=` are read but not acted on, so they are still planned.
+const TIMER_KEYS: &[&str] = &[
+    "OnCalendar",
+    "OnActiveSec",
+    "OnBootSec",
+    "OnStartupSec",
+    "OnUnitActiveSec",
+    "OnUnitInactiveSec",
+    "Unit",
+    "RemainAfterElapse",
+];
+
 fn starts(key: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|p| key.starts_with(p))
 }
@@ -324,6 +337,7 @@ pub fn classify(ty: UnitType, section: &str, key: &str) -> Support {
         }
         "Install" if INSTALL_KEYS.contains(&key) => Support::Supported,
         "Service" if ty == UnitType::Service => exec_key(key, SERVICE_KEYS),
+        "Timer" if ty == UnitType::Timer && TIMER_KEYS.contains(&key) => Support::Supported,
         "Socket" | "Timer" | "Path" if section == ty.section().unwrap_or("") => Support::Planned,
         "Mount" | "Automount" | "Swap" => Support::Ignored("droidc doesn't mount filesystems"),
         "Slice" | "Scope" => Support::Ignored(NO_CGROUPS),

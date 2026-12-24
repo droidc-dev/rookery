@@ -9,7 +9,8 @@
 //! `AccuracySec=`, `RandomizedDelaySec=`, `FixedRandomDelay=` and the `OnClockChange=` and
 //! `OnTimezoneChange=` triggers are not acted on: a timer elapses at its exact time.
 //!
-//! Nothing runs timers yet: the executor still skips `.timer` units.
+//! [`crate::executor`] runs timers with this; `Persistent=` and `WakeSystem=` are read here but
+//! not acted on there yet.
 
 use crate::calendar::{Calendar, Civil};
 use crate::loader::LoadedUnit;
@@ -29,6 +30,18 @@ impl fmt::Display for TimerWarning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}={}: {}", self.key, self.value, self.message)
     }
+}
+
+/// The name of the unit a timer activates: its `Unit=`, or the service named as the timer is.
+#[must_use]
+pub fn triggered(unit: &LoadedUnit) -> String {
+    unit.value("Timer", "Unit").map_or_else(
+        || {
+            let name = unit.id.to_string();
+            format!("{}.service", name.strip_suffix(".timer").unwrap_or(&name))
+        },
+        str::to_string,
+    )
 }
 
 /// What a monotonic timer counts from.
