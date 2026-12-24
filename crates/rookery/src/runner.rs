@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read as _};
-use std::os::fd::OwnedFd;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -233,6 +233,13 @@ impl Runner {
     /// Waits up to `max_wait` for a child to exit, a notification or a due timer (less while
     /// processes are tracked, see [`TICK`]), then handles whatever happened.
     pub fn step(&mut self, max_wait: Duration) {
+        self.step_with(max_wait, None);
+    }
+
+    /// [`Runner::step`], which also stops waiting when `wake` can be read: how a manager with
+    /// other work (a bus, a control socket) gets a turn without waiting out `max_wait`. The
+    /// descriptor is the caller's to drain.
+    pub fn step_with(&mut self, max_wait: Duration, wake: Option<BorrowedFd<'_>>) {
         let now = Instant::now();
         let mut wait = max_wait;
         if let Some(next) = self.timers.values().chain(self.job_timers.values()).min() {
@@ -241,7 +248,7 @@ impl Runner {
         if !self.tracker.is_idle() || !self.pid_waits.is_empty() {
             wait = wait.min(TICK);
         }
-        self.wait(wait);
+        self.wait(wait, wake);
         // First: what a spawn below passes on must not hold a descriptor that hung up already.
         self.handle_fd_hangups();
         self.handle_processes();
@@ -275,12 +282,15 @@ impl Runner {
         self.apply(effects);
     }
 
-    fn wait(&self, timeout: Duration) {
+    fn wait(&self, timeout: Duration, wake: Option<BorrowedFd<'_>>) {
         let mut fds: Vec<PollFd<'_>> = self
             .tracker
             .wake_fds()
             .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN))
             .collect();
+        if let Some(wake) = wake {
+            fds.push(PollFd::from_borrowed_fd(wake, PollFlags::IN));
+        }
         if let Some(socket) = &self.notify {
             fds.push(PollFd::new(socket, PollFlags::IN));
         }

@@ -115,3 +115,45 @@ fn timers_start_their_services_on_time() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A manager with other work passes a descriptor: once it can be read, the step ends at once
+/// instead of waiting out its time.
+#[test]
+fn a_readable_wake_descriptor_ends_the_wait() {
+    let dir = std::env::temp_dir().join(format!("rookery-wake-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("units")).unwrap();
+    write(&dir, "boot.target", "");
+    let path = SearchPath::from_dirs(vec![dir.join("units")]);
+    let graph = DependencyGraph::load(&Loader::new(path), &n("boot.target"), Scope::User);
+    let config = RunnerConfig {
+        scope: Scope::User,
+        manager_environment: Vec::new(),
+        process_environment: Vec::new(),
+        home: None,
+        shell: None,
+        notify_socket: None,
+        host: Host::default(),
+        facts: SpecContext::for_unit(n("boot.target"), Scope::User),
+    };
+    let mut runner = Runner::new(graph, config).unwrap();
+    let (read, write_end) = std::os::unix::net::UnixStream::pair().unwrap();
+
+    use std::io::Write as _;
+    use std::os::fd::AsFd as _;
+    let began = Instant::now();
+    runner.step_with(Duration::from_millis(300), Some(read.as_fd()));
+    assert!(
+        began.elapsed() >= Duration::from_millis(250),
+        "nothing to read: the wait runs its time"
+    );
+    (&write_end).write_all(b"x").unwrap();
+    let began = Instant::now();
+    runner.step_with(Duration::from_secs(30), Some(read.as_fd()));
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
