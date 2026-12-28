@@ -24,8 +24,8 @@
 //!
 //! Every process is started in a session of its own (`setsid`), as systemd does, so it has no
 //! controlling terminal and isn't in the manager's process group; nothing signals by process group,
-//! the tracker signals each process by its pid. `NoNewPrivileges=yes` is applied with `prctl`. `std`'s
-//! `Command` reports a failed `execve` from `spawn`, so the lifecycle's `after_exec: false` (report
+//! the tracker signals each process by its pid. `NoNewPrivileges=yes` is applied with `prctl`. A
+//! failed `execve` is reported from [`spawn`], so the lifecycle's `after_exec: false` (report
 //! the fork alone) can't be honoured: a `Type=simple` service whose program can't be executed fails
 //! its start with `Result=resources` here, where systemd lets the start succeed and the service
 //! then fail with exit status 203.
@@ -34,8 +34,7 @@
 //! ([`crate::fdstore`]) for `ExecStart=` only, as in systemd, and later the sockets of socket
 //! activation, which will share this.
 //!
-//! Not here yet: `$SYSTEMD_EXEC_PID` (the process's own pid, which `Command` can't put in the
-//! environment it fixes before forking), `StandardOutput=journal` (the journal stand-in isn't wired
+//! Not here yet: `$SYSTEMD_EXEC_PID` (the process's own pid), `StandardOutput=journal` (the journal stand-in isn't wired
 //! to the manager, so journal output goes to the manager's own stdout and stderr), `tty`, `socket`
 //! and `fd:` streams (also the manager's, with a notice), `ExecSearchPath=`, and `User=`/`Group=`
 //! (`docs/design/systemd-standin.md`, "Decisions": units run as the app uid).
@@ -46,11 +45,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
-use std::os::raw::c_char;
+use std::os::raw::{c_char, c_int, c_void};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio as StdStdio};
 use std::time::Duration;
 
 use crate::lifecycle::ServiceResult;
@@ -576,44 +574,42 @@ fn open_file(path: &Path, mode: FileMode) -> io::Result<File> {
     options.open(path)
 }
 
-/// The standard streams for `plan`: stdin, stdout, stderr.
-fn streams(plan: &ExecPlan) -> io::Result<(StdStdio, StdStdio, StdStdio)> {
-    let stdin_file = match &plan.stdin {
-        StreamPlan::File { path, .. } => Some(File::open(path)?),
+/// The standard streams for `plan`: stdin, stdout, stderr; `None` is the manager's own. Each is
+/// numbered past 2, so that putting one in place can't overwrite the next one's source.
+fn streams(plan: &ExecPlan) -> io::Result<[Option<OwnedFd>; 3]> {
+    fn high(file: File) -> io::Result<OwnedFd> {
+        let fd = OwnedFd::from(file);
+        if fd.as_raw_fd() > 2 {
+            return Ok(fd);
+        }
+        Ok(rustix::io::fcntl_dupfd_cloexec(&fd, 3)?)
+    }
+    let null = || {
+        high(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/null")?,
+        )
+    };
+    let copy = |fd: &Option<OwnedFd>| fd.as_ref().map(OwnedFd::try_clone).transpose();
+    let stdin = Some(match &plan.stdin {
+        StreamPlan::File { path, .. } => high(File::open(path)?)?,
+        _ => null()?,
+    });
+    let stdout = match &plan.stdout {
+        StreamPlan::File { path, mode } => Some(high(open_file(path, *mode)?)?),
+        StreamPlan::Null => Some(null()?),
+        StreamPlan::SameAsStdin => copy(&stdin)?,
         _ => None,
-    };
-    let same_as_stdin = || -> io::Result<StdStdio> {
-        Ok(match &stdin_file {
-            Some(f) => f.try_clone()?.into(),
-            None => StdStdio::null(),
-        })
-    };
-    let stdout_file = match &plan.stdout {
-        StreamPlan::File { path, mode } => Some(open_file(path, *mode)?),
-        _ => None,
-    };
-    let stdout = match (&plan.stdout, &stdout_file) {
-        (_, Some(f)) => f.try_clone()?.into(),
-        (StreamPlan::Null, None) => StdStdio::null(),
-        (StreamPlan::SameAsStdin, None) => same_as_stdin()?,
-        _ => StdStdio::inherit(),
     };
     let stderr = match &plan.stderr {
-        StreamPlan::File { path, mode } => open_file(path, *mode)?.into(),
-        StreamPlan::Null => StdStdio::null(),
-        StreamPlan::SameAsStdout => match (&plan.stdout, &stdout_file) {
-            (_, Some(f)) => f.try_clone()?.into(),
-            (StreamPlan::Null, None) => StdStdio::null(),
-            (StreamPlan::SameAsStdin, None) => same_as_stdin()?,
-            _ => StdStdio::inherit(),
-        },
-        StreamPlan::Manager | StreamPlan::SameAsStdin => StdStdio::inherit(),
+        StreamPlan::File { path, mode } => Some(high(open_file(path, *mode)?)?),
+        StreamPlan::Null => Some(null()?),
+        StreamPlan::SameAsStdout => copy(&stdout)?,
+        StreamPlan::Manager | StreamPlan::SameAsStdin => None,
     };
-    let stdin = match stdin_file {
-        Some(f) => f.into(),
-        None => StdStdio::null(),
-    };
-    Ok((stdin, stdout, stderr))
+    Ok([stdin, stdout, stderr])
 }
 
 /// Starts `plan` in a session of its own and returns its pid once `execve` has succeeded. The
@@ -633,14 +629,14 @@ const PID_VAR_LEN: usize = 32;
 const LISTEN_PID: &str = "LISTEN_PID";
 const WATCHDOG_PID: &str = "WATCHDOG_PID";
 
-/// What the child needs to pass descriptors on and to set the variables that hold its pid
-/// (`$LISTEN_PID` with descriptors, `$WATCHDOG_PID` with `$WATCHDOG_USEC`), all allocated before
-/// the fork.
-struct Inherit {
-    /// The sources, as raw numbers; the child moves each to fd 3 + its index.
-    fds: Vec<i32>,
-    /// Where the sources are first copied to, out of the way of the targets.
-    scratch: Vec<i32>,
+/// What the child needs, all allocated before it is made: between `clone` and `execve` another
+/// thread's locks, the allocator's among them, may be held by nobody who would let them go.
+struct Child {
+    program: CString,
+    /// Owns the strings `argv` points to.
+    #[allow(dead_code)]
+    args: Vec<CString>,
+    argv: Vec<*const c_char>,
     /// Owns the strings `envp` points to.
     #[allow(dead_code)]
     env: Vec<CString>,
@@ -648,38 +644,47 @@ struct Inherit {
     envp: Vec<*const c_char>,
     /// `NAME=` and room for the pid, one buffer for each variable that holds it.
     pid_vars: Vec<Vec<u8>>,
+    working_directory: CString,
+    no_new_privileges: bool,
+    /// The standard streams, numbered past 2; `None` stays the manager's.
+    streams: [Option<OwnedFd>; 3],
+    /// The sources, as raw numbers; the child moves each to fd 3 + its index.
+    fds: Vec<i32>,
+    /// Where the sources are first copied to, out of the way of the targets.
+    scratch: Vec<i32>,
+    /// Where a failure before or in `execve` is reported; past the targets, closes on exec.
+    report: OwnedFd,
 }
-
-// SAFETY: the pointers in `envp` point into `env` and `pid_vars`, which move together with it.
-unsafe impl Send for Inherit {}
-// SAFETY: as above; nothing shares an `Inherit` between threads, the closure only needs the bound.
-unsafe impl Sync for Inherit {}
 
 extern "C" {
     static mut environ: *const *const c_char;
+    // The C library's, for what rustix leaves out. `clone` is variadic in all three of them.
+    fn clone(
+        run: extern "C" fn(*mut c_void) -> c_int,
+        stack: *mut c_void,
+        flags: c_int,
+        arg: *mut c_void,
+        ...
+    ) -> c_int;
+    fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
+    fn signal(signum: c_int, handler: usize) -> usize;
+    fn pthread_sigmask(how: c_int, set: *const c_void, old: *mut c_void) -> c_int;
+    fn _exit(status: c_int) -> !;
 }
+
+const SIG_DFL: usize = 0;
+const SIG_SETMASK: c_int = 2;
+
+/// The child's stack until `execve`, in 16-byte units (its alignment): 64 KiB. `execvp` puts a path
+/// on it.
+const STACK: usize = 4096;
 
 /// The first number the sources are copied to: past the targets, fd 3 up to `count` of them.
 fn scratch_base(count: usize) -> i32 {
     i32::try_from(count).unwrap_or(i32::MAX).saturating_add(3)
 }
 
-/// Opens `/dev/null` (close-on-exec) on each of the numbers in `range` that is free.
-fn reserve(range: std::ops::Range<i32>) -> io::Result<Vec<OwnedFd>> {
-    let null = File::open("/dev/null")?;
-    let mut reserved = Vec::new();
-    for target in range {
-        // SAFETY: only asks whether the number is open; nothing is read through it.
-        let free = rustix::io::fcntl_getfd(unsafe { BorrowedFd::borrow_raw(target) })
-            .is_err_and(|e| e == rustix::io::Errno::BADF);
-        if free {
-            reserved.push(rustix::io::fcntl_dupfd_cloexec(&null, target)?);
-        }
-    }
-    Ok(reserved)
-}
-
-impl Inherit {
+impl Child {
     /// The variables that hold the child's pid: `$LISTEN_PID` with descriptors to pass on,
     /// `$WATCHDOG_PID` with `$WATCHDOG_USEC`.
     fn pid_vars(plan: &ExecPlan, fds: &[BorrowedFd<'_>]) -> Vec<&'static str> {
@@ -693,19 +698,20 @@ impl Inherit {
         names
     }
 
-    fn new(
-        plan: &ExecPlan,
-        fds: &[BorrowedFd<'_>],
-        names: Vec<&'static str>,
-    ) -> io::Result<Inherit> {
-        let mut env = Vec::new();
-        for (k, v) in plan
+    fn new(plan: &ExecPlan, fds: &[BorrowedFd<'_>], report: OwnedFd) -> io::Result<Child> {
+        let c = |s: &[u8]| CString::new(s).map_err(io::Error::other);
+        let names = Child::pid_vars(plan, fds);
+        let args = plan
+            .argv
+            .iter()
+            .map(|a| c(a.as_bytes()))
+            .collect::<io::Result<Vec<_>>>()?;
+        let env = plan
             .environment
             .iter()
             .filter(|(k, _)| !names.contains(&k.as_str()))
-        {
-            env.push(CString::new(format!("{k}={v}")).map_err(io::Error::other)?);
-        }
+            .map(|(k, v)| c(format!("{k}={v}").as_bytes()))
+            .collect::<io::Result<Vec<_>>>()?;
         let mut pid_vars = Vec::new();
         for name in names {
             let mut var = vec![0u8; PID_VAR_LEN];
@@ -713,23 +719,72 @@ impl Inherit {
             var[name.len()] = b'=';
             pid_vars.push(var);
         }
+        let mut argv: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
+        argv.push(std::ptr::null());
         let mut envp: Vec<*const c_char> = env.iter().map(|e| e.as_ptr()).collect();
         envp.extend(pid_vars.iter().map(|v| v.as_ptr().cast::<c_char>()));
         envp.push(std::ptr::null());
-        Ok(Inherit {
-            fds: fds.iter().map(AsRawFd::as_raw_fd).collect(),
-            scratch: vec![-1; fds.len()],
+        Ok(Child {
+            program: c(plan.program.as_os_str().as_bytes())?,
+            args,
+            argv,
             env,
             envp,
             pid_vars,
+            working_directory: c(plan.working_directory.as_os_str().as_bytes())?,
+            no_new_privileges: plan.no_new_privileges,
+            streams: streams(plan)?,
+            fds: fds.iter().map(AsRawFd::as_raw_fd).collect(),
+            scratch: vec![-1; fds.len()],
+            report,
         })
     }
 
-    /// Runs in the child, between fork and exec: only async-signal-safe calls, no allocation.
+    /// What `clone` runs in the child. Never returns: it becomes the program, or reports why not.
+    extern "C" fn run(child: *mut c_void) -> c_int {
+        // SAFETY: `spawn_with_fds` passes a `Child` that outlives the call, and this process has
+        // its own copy of it.
+        let child = unsafe { &mut *child.cast::<Child>() };
+        let error = child.exec().raw_os_error().unwrap_or(0);
+        let _ = rustix::io::write(&child.report, &error.to_ne_bytes());
+        // SAFETY: always sound; no destructor or exit handler of the manager's may run here.
+        unsafe { _exit(1) }
+    }
+
+    /// Becomes the program; returns only with the reason it couldn't.
+    fn exec(&mut self) -> io::Error {
+        if let Err(e) = self.apply() {
+            return e;
+        }
+        // SAFETY: the pointers are to null-terminated strings and null-terminated arrays of them,
+        // which `self` owns.
+        unsafe { execvp(self.program.as_ptr(), self.argv.as_ptr()) };
+        io::Error::last_os_error()
+    }
+
+    /// Runs in the child, before exec: only async-signal-safe calls, no allocation.
     fn apply(&mut self) -> io::Result<()> {
-        // `$LISTEN_PID` and `$WATCHDOG_PID` are this process's pid, which only the child knows. `std` sets the
-        // environment of a `Command` after these closures have run, so a `Command` whose
-        // environment was never touched is used and `environ` is set here: `execvp` takes it.
+        for (i, stream) in self.streams.iter().enumerate() {
+            let Some(stream) = stream else { continue };
+            // SAFETY: wrapped only for the call and never dropped, as below.
+            let mut target =
+                ManuallyDrop::new(unsafe { OwnedFd::from_raw_fd(i32::try_from(i).unwrap_or(0)) });
+            rustix::io::dup2(stream, &mut target)?;
+        }
+        rustix::process::chdir(self.working_directory.as_c_str())?;
+        // A Rust program ignores SIGPIPE, and a thread of the manager may block signals; both would
+        // outlive the exec. An all-zero set is the empty one, and 128 bytes hold every C library's.
+        let empty = [0u64; 16];
+        // SAFETY: `signal` gets a valid number and handler, `pthread_sigmask` a set it only reads.
+        unsafe {
+            signal(rustix::process::Signal::PIPE.as_raw(), SIG_DFL);
+            pthread_sigmask(SIG_SETMASK, empty.as_ptr().cast(), std::ptr::null_mut());
+        }
+        rustix::process::setsid()?;
+        if self.no_new_privileges {
+            rustix::thread::set_no_new_privs(true)?;
+        }
+        // `$LISTEN_PID` and `$WATCHDOG_PID` are this process's pid, which only the child knows.
         let mut pid = rustix::process::getpid()
             .as_raw_nonzero()
             .get()
@@ -774,8 +829,8 @@ impl Inherit {
             // The copy goes with the exec.
             std::mem::forget(tmp);
         }
-        // SAFETY: the child is single-threaded, and `envp` is null-terminated and lives as long as
-        // the closure that owns it.
+        // `execvp` passes `environ` on.
+        // SAFETY: the child is single-threaded, and `envp` is null-terminated and owned by `self`.
         unsafe { environ = self.envp.as_ptr() };
         Ok(())
     }
@@ -787,54 +842,48 @@ impl Inherit {
 /// `$WATCHDOG_USEC` ([`ExecContext::watchdog_usec`]) gets `$WATCHDOG_PID` too, the child's own pid
 /// (`sd_watchdog_enabled(3)`).
 ///
+/// The child is made with the C library's `clone`, not `std`'s `Command`, which needs `fork` for
+/// anything run before `execve`. On x86_64 musl's `fork` is the system call of that name, which
+/// Android's app seccomp filter refuses (`ENOSYS`), so no unit would start in a guest there.
+///
 /// # Errors
 ///
 /// As [`spawn`].
 pub fn spawn_with_fds(plan: &ExecPlan, fds: &[BorrowedFd<'_>]) -> io::Result<u32> {
-    let (stdin, stdout, stderr) = streams(plan)?;
-    let mut cmd = Command::new(&plan.program);
-    let mut argv = plan.argv.iter();
-    if let Some(argv0) = argv.next() {
-        cmd.arg0(argv0);
+    let (reader, writer) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+    // Past the numbers the child puts descriptors on, or one would replace it and get the error.
+    let report = rustix::io::fcntl_dupfd_cloexec(&writer, scratch_base(fds.len()))?;
+    drop(writer);
+    let mut child = Child::new(plan, fds, report)?;
+    let mut stack = vec![0u128; STACK];
+    // SAFETY: without CLONE_VM the child has a copy of this memory, stack included, so nothing of
+    // the manager's is touched; `Child::run` makes only async-signal-safe calls and never returns.
+    // The stack grows down from its end, which `u128` aligns.
+    let pid = unsafe {
+        clone(
+            Child::run,
+            stack.as_mut_ptr().add(STACK).cast(),
+            rustix::process::Signal::CHILD.as_raw(),
+            std::ptr::from_mut(&mut child).cast(),
+        )
+    };
+    let error = io::Error::last_os_error();
+    // The report's other end with it, or the read below would never end.
+    drop(child);
+    let Some(pid) = rustix::process::Pid::from_raw(pid).filter(|p| p.as_raw_nonzero().get() > 0)
+    else {
+        return Err(error);
+    };
+    // Nothing comes when `execve` succeeds: it closes the child's end.
+    let mut report = Vec::new();
+    File::from(reader).read_to_end(&mut report)?;
+    if let Ok(errno) = <[u8; 4]>::try_from(report.as_slice()) {
+        while rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty())
+            .is_err_and(|e| e == rustix::io::Errno::INTR)
+        {}
+        return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(errno)));
     }
-    cmd.args(argv)
-        .current_dir(&plan.working_directory)
-        .stdin(stdin)
-        .stdout(stdout)
-        .stderr(stderr);
-    // The numbers the child puts descriptors on, kept free here until it has forked: `std`'s pipe
-    // that reports a failed `execve` is on a free number, and would be overwritten if it were one
-    // of them (the child would then write the error into a service's descriptor).
-    let mut reserved = Vec::new();
-    let mut inherit = None;
-    let pid_vars = Inherit::pid_vars(plan, fds);
-    if pid_vars.is_empty() {
-        cmd.env_clear()
-            .envs(plan.environment.iter().map(|(k, v)| (k, v)));
-    } else {
-        reserved = reserve(3..scratch_base(fds.len()))?;
-        inherit = Some(Inherit::new(plan, fds, pid_vars)?);
-    }
-    let no_new_privileges = plan.no_new_privileges;
-    // SAFETY: the closure runs in the child between fork and exec, where only async-signal-safe
-    // calls are allowed. It makes system calls through rustix, which neither allocates nor takes
-    // locks, and touches no state but a copied `bool` and what `Inherit::apply` is documented to.
-    unsafe {
-        cmd.pre_exec(move || {
-            rustix::process::setsid()?;
-            if no_new_privileges {
-                rustix::thread::set_no_new_privs(true)?;
-            }
-            if let Some(inherit) = inherit.as_mut() {
-                inherit.apply()?;
-            }
-            Ok(())
-        });
-    }
-    // Dropping the `Child` neither waits for nor kills it; the tracker reaps it by pid.
-    let pid = cmd.spawn()?.id();
-    drop(reserved);
-    Ok(pid)
+    Ok(pid.as_raw_nonzero().get().unsigned_abs())
 }
 
 #[cfg(test)]
@@ -1232,17 +1281,6 @@ mod tests {
         let pid = spawn(&plan(&c, &c.exec_start[0], &ctx()).unwrap()).unwrap();
         assert_eq!(wait(pid).exit_status(), Some(0));
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "from the file\n");
-    }
-
-    #[test]
-    fn only_free_numbers_are_reserved() {
-        // Far from what a test runner has open.
-        let null = File::open("/dev/null").unwrap();
-        let taken = rustix::io::fcntl_dupfd_cloexec(&null, 901).unwrap();
-        assert_eq!(taken.as_raw_fd(), 901);
-        let reserved = reserve(900..903).unwrap();
-        let numbers: Vec<i32> = reserved.iter().map(AsRawFd::as_raw_fd).collect();
-        assert_eq!(numbers, [900, 902]);
     }
 
     #[test]
