@@ -1,5 +1,5 @@
 //! A failed `execve` with descriptors passed on ([`rookery::exec::spawn_with_fds`]) must not write
-//! its error into one of them: `std` reports the failure over a pipe of its own, which would be
+//! its error into one of them: the failure is reported over a pipe, which would be
 //! overwritten by a descriptor moved onto its number.
 //!
 //! Its own test binary, with this one test: the numbers the pipe may take are only free of other
@@ -16,7 +16,7 @@ use rookery::exec::{spawn_with_fds, ExecPlan, StreamPlan};
 fn a_failed_exec_with_descriptors_does_not_write_into_them() {
     let dir = std::env::temp_dir().join(format!("rk-spawn-fds-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    // Enough of them to cover the numbers of `std`'s pipe, which is opened after the standard
+    // Enough of them to cover the numbers of the pipe, which is opened after the standard
     // streams, so not on the first free ones. Sources far up, so those numbers are free here.
     let names: Vec<String> = (0..12).map(|i| format!("f{i}")).collect();
     let files: Vec<OwnedFd> = names
